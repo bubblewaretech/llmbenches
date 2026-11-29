@@ -1,0 +1,160 @@
+"""Answer extraction and small statistics helpers."""
+from __future__ import annotations
+
+import json
+import re
+import statistics
+import zlib
+
+
+def stable_hash(s: str) -> int:
+    return zlib.crc32(s.encode("utf-8"))
+
+
+def median(xs):
+    xs = [x for x in xs if x is not None]
+    return statistics.median(xs) if xs else None
+
+
+def mean(xs):
+    xs = [x for x in xs if x is not None]
+    return sum(xs) / len(xs) if xs else None
+
+
+def pct(n, d):
+    return None if not d else round(100.0 * n / d, 1)
+
+
+def rnd(x, n=2):
+    return None if x is None else round(x, n)
+
+
+# --------------------------------------------------------------------- code
+_FENCE_RE = re.compile(r"```[ \t]*([A-Za-z0-9_+-]*)[^\n]*\n(.*?)```", re.S)
+
+
+def extract_code(text: str, entry: str) -> str:
+    """Pick the python code block that defines `entry`; fall back sensibly."""
+    blocks = [(lang.lower(), body) for lang, body in _FENCE_RE.findall(text)]
+    if not blocks:
+        # Unterminated fence (e.g. output truncated) -> take everything after it.
+        m = re.search(r"```[ \t]*(?:python|py)?[^\n]*\n(.*)", text, re.S)
+        if m:
+            return m.group(1)
+        return text
+    defn = re.compile(rf"^\s*(?:async\s+)?(?:def|class)\s+{re.escape(entry)}\b", re.M)
+    py = [b for lang, b in blocks if lang in ("python", "py", "python3", "")]
+    for b in reversed(py or [b for _, b in blocks]):
+        if defn.search(b):
+            return b
+    pool = py or [b for _, b in blocks]
+    return max(pool, key=len)
+
+
+# ------------------------------------------------------------------ answers
+_ANSWER_RE = re.compile(r"ANSWER\s*[:：]\s*\**\s*\(?\s*([A-Za-z])\s*\)?(?![A-Za-z])", re.I)
+
+
+def extract_letter(text: str, valid: str) -> str | None:
+    valid = valid.upper()
+    hits = [m.group(1).upper() for m in _ANSWER_RE.finditer(text)]
+    hits = [h for h in hits if h in valid]
+    if hits:
+        return hits[-1]
+    # Fallbacks: "the answer is (C)", "**C)**" on the final line
+    m = list(re.finditer(r"answer\s+is\s*[:\-]?\s*\**\(?([A-Za-z])\)?(?![A-Za-z])", text, re.I))
+    for mm in reversed(m):
+        if mm.group(1).upper() in valid:
+            return mm.group(1).upper()
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    if lines:
+        m2 = re.fullmatch(r"\**\(?([A-Za-z])\)?[.):]?\**", lines[-1])
+        if m2 and m2.group(1).upper() in valid:
+            return m2.group(1).upper()
+    return None
+
+
+# A number not glued to a preceding letter/digit/hyphen, so "CHA2DS2", "CURB-65", "PaO2" are skipped.
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9_\-.])(?:[-+]?\d[\d,]*(?:\.\d+)?(?:[eE][-+]?\d+)?|[-+]?\.\d+)")
+
+
+def _to_float(tok: str) -> float | None:
+    try:
+        return float(tok.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def extract_number(text: str) -> float | None:
+    ms = list(re.finditer(r"ANSWER\s*[:：]\s*\**\s*([^\n]*)", text, re.I))
+    for m in reversed(ms):
+        line = m.group(1)
+        if "=" in line:  # "ANSWER: CHA2DS2-VASc = 4" -> take what follows the last '='
+            line = line.rsplit("=", 1)[1]
+        n = _NUM_RE.search(line.replace("\\", " ").replace("$", " "))
+        if n:
+            v = _to_float(n.group(0))
+            if v is not None:
+                return v
+    lines = [ln for ln in text.strip().splitlines() if ln.strip()]
+    if lines:
+        nums = _NUM_RE.findall(lines[-1])
+        if nums:
+            return _to_float(nums[-1])
+    return None
+
+
+def extract_json(text: str) -> dict | None:
+    """Return the last JSON object in the text (handles ```json fences and trailing commas)."""
+    candidates = []
+    for lang, body in _FENCE_RE.findall(text):
+        candidates.append(body)
+    candidates.extend(_balanced_objects(text))
+    for cand in reversed(candidates):
+        obj = _loads_lenient(cand)
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def _balanced_objects(text: str) -> list[str]:
+    out, depth, start, in_str, esc = [], 0, None, False, False
+    for i, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}" and depth:
+            depth -= 1
+            if depth == 0 and start is not None:
+                out.append(text[start : i + 1])
+    return out
+
+
+def _loads_lenient(s: str):
+    s = s.strip()
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        pass
+    fixed = re.sub(r",\s*([}\]])", r"\1", s)
+    fixed = re.sub(r"//[^\n]*", "", fixed)
+    try:
+        return json.loads(fixed)
+    except json.JSONDecodeError:
+        return None
+
+
+def slugify(s: str, maxlen: int = 60) -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-")
+    return s[:maxlen] or "model"
