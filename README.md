@@ -5,7 +5,7 @@ A benchmark for local LLMs that measures **inference speed** together with **acc
 | Suite | What it measures | How it's scored |
 |---|---|---|
 | `speed` | Decode tok/s, cold prefill tok/s and TTFT at 1K/4K/16K prompts, cached-prefix TTFT, aggregate throughput with 1/2/4 parallel streams | Client-side timing of the token stream, plus server-reported `timings` when available (Splash, llama-server) |
-| `coding` | 12 original Python tasks (easy → hard, 237 hidden tests), plus one **long-horizon** task: an order-matching engine built over 5 follow-up change requests in one chat (56 tests). Also reports generation speed and time-to-solution | Code runs in an isolated subprocess against hidden tests. pass@1, then one fix attempt using test feedback. The long-horizon task re-runs every earlier stage's tests after each stage and counts **regressions** (drift) |
+| `coding` | **Expert level (default): mostly assembly.** Seven RISC-V (RV32IM) assembly tasks: big-integer arithmetic, a UTF-8/UTF-16 transcoder, an snprintf-style formatter, an LZ decompressor, a stable sort with comparator callbacks, a hash map on malloc/free, and a maintenance task that changes an existing asm module. Plus a 5-stage **long-horizon** asm task (a bytecode VM), a Python static linker, and the 5-stage Python order-matching engine. `--coding-level standard` runs the original 12 Python tasks instead | Python runs in an isolated subprocess. Assembly is assembled and run in a built-in RV32 emulator that enforces the calling convention and memory bounds. Hidden tests, pass@1, then one fix attempt with test feedback. Long-horizon tasks re-run every earlier stage's tests after each stage and count **regressions** (drift) |
 | `medical` | **Generated expert cases**, where each case states its own protocol and the model must work through it step by step: multi-dose infusion pharmacokinetics, an anti-Xa heparin protocol, an hourly DKA insulin protocol, a naive-Bayes differential, and drug interactions in a fictional formulary. Plus a 37-item bank of hard question types | Cases: every field of a JSON answer is checked against a key computed from the case's own numbers. Bank: exact letter / letter-set match on shuffled options, or a number within tolerance |
 | `legal` | **Generated deal rooms** (MSA, Order Form, four amendments, schedules and business records; about 9K tokens) with 21 questions. Answers need several documents, several rules and arithmetic: CPI escalation, graduated usage, aggregate liability caps, SLA credits, deemed receipt across time zones, cure and termination, renewal deadlines, affiliates through an ownership chart, amendment validity | Structured JSON compared to an exact answer key, scored by category, plus the number of fully correct documents |
 
@@ -13,8 +13,9 @@ No dependencies: it uses only the Python standard library (3.10+). It works with
 
 ## Why it resists benchmaxing
 
-- **Coding tasks are written as specifications, not well-known puzzles.** You won't find a LeetCode/HumanEval/MBPP clone here. Every task has deliberate traps that a memorized solution misses: exact integer or Decimal arithmetic where floats fail, C-style vs Python integer division, banker's rounding applied once per sale, pre-order vs BFS traversal, simultaneous vs chained replacements, `true != 1`, and validating before executing. A self-check confirms that naive solutions fail the trap tests.
-- **The long-horizon coding task tests drift, not recall.** Each stage adds a feature that interacts with the earlier ones (market/IOC/FOK orders, modify with priority rules, stop-order cascades, iceberg orders, self-trade prevention). The model must return the whole updated module every time, and an earlier test that breaks later counts as a regression.
+- **Most coding tasks are in assembly, where nothing can be glossed over.** Each expert task is a precise specification for a whole RV32 assembly module: register allocation, stack frames, struct offsets, signed versus unsigned compares, byte-level memory access. One wrong register or offset breaks code far away from the mistake. The emulator is strict. Callee-saved registers carry canaries. Caller-saved registers hold poison values at entry and are trashed by every callback, as a real callee is allowed to do. Buffers have unmapped guard zones, inputs are read-only, misaligned accesses fault, and each call has an instruction budget. Code that only works by luck fails. Each fault is reported with the faulting instruction's source line, so the fix attempt gets the kind of feedback a debugger gives.
+- **Coding tasks are written as specifications, not well-known puzzles.** You won't find a LeetCode/HumanEval/MBPP clone here. Every task has deliberate traps that a memorized solution misses: exact cut-offs and check orders, INT_MIN edge cases, comparator budgets that rule out quadratic sorts, tombstones that must survive a resize, and a relocation whose value comes from a different instruction. Each reference passes all of its hidden tests, and mutation testing (30+ plausible bugs per task) shows the tests catch typical mistakes.
+- **The long-horizon coding tasks test drift, not recall.** Each stage adds a feature that cuts across the earlier ones. In the asm VM, exceptions must unwind call frames, the operand stack and every error path written in earlier stages. The model must return the whole updated program every time, and an earlier test that breaks later counts as a regression. The asm VM keeps only the latest version of the program in context, so the model works from its own code rather than from the conversation's history.
 - **Medical cases are generated from a seed, and their protocols are too.** Change `--medical-seed` and you get cases no model has seen. Each case states its own protocol: thresholds, adjustment steps, rounding rules, rate floors, persistence windows. The constants are randomized, so they differ from textbook values and a remembered default gives the wrong answer. Most families are step-by-step simulations (a run of anti-Xa levels, ten hours of insulin and potassium, a dosing record with a late dose and a held dose), so one slip carries through every later answer. Traps are planted deliberately: absent findings that must count in Bayes, a stopped drug whose inhibition is still active, a line-change pause that must not be counted as a protocol hold. A selftest checks every key against an independent re-derivation.
 - **The medical bank targets what saturated benchmarks miss.** The bank was written for this bench and isn't copied from MedQA or USMLE banks. A familiar vignette has one detail that flips the usual answer. Select-all-that-apply items score only the exact set. Abstention items ask the model to say "cannot be determined" when a value is truly missing, but not when it is only buried in the vignette. Other items use fabricated drugs, scores and guidelines, or a false premise. Options are re-shuffled with a seed, so memorized letter keys don't help.
 - **Legal deal rooms are generated procedurally from a seed.** Change `--legal-seed` and you get deals no model has ever seen. No single clause gives an answer. The General Cap needs the multiplier in force on the incident date (Amendment No. 3 rewrote Amendment No. 1, but only from the next Contract Year), 12 months of invoices, and earlier claims from the same Contract Year. Deemed receipt needs a UTC timestamp converted to the recipient's local time, a 5 p.m. cutoff, and that city's closure days. An amendment signed by a "Director of Procurement" has no effect, because the MSA requires a Vice President or above. Decoys (a term sheet and an internal summary that is partly wrong) give tempting wrong numbers.
@@ -58,6 +59,8 @@ ssh -N -L 8000:127.0.0.1:8000 you@your-splash-mac
 The seeds used are saved in each run's results.json, so you can always check which question set a result came from. To look at the questions behind a seed, run python3 bench.py show-doc 50 for a legal bundle or python3 bench.py show-case 0 --seed 7 for a medical case.
 
 eg `python3 bench.py run --tag qwen4B-35B-A3B-Q8-unsloth-spash --medical-seed 7 --legal-seed 50`
+or
+eg. `python3 bench.py run --suites medical,legal --tag expert-v1`
 
 with just agaainst medical egal
 eg `python3 bench.py run --suites medical,legal --medical-seed 5 --legal-seed 42 --tag qwen4B-35B-A3B-Q8-unsloth-spash-m7-l50`
@@ -119,9 +122,10 @@ Useful `run` options:
 | `--contexts` | `1k,4k,16k` | Prefill test sizes; add `32k` to test long context |
 | `--concurrency` | `1,2,4` | Parallel streams for the batching test (Splash defaults to 4 lanes) |
 | `--fix-attempts` | `1` | Coding retries with failing-test feedback (`0` = pass@1 only) |
-| `--max-tokens` | 16384 | Raise this if `truncated_responses` > 0 for a heavy-reasoning model. Expert cases and deal rooms can need long reasoning |
+| `--max-tokens` | 32768 coding / 16384 others | Raise this if responses are cut off (`truncated_responses` > 0) for a heavy-reasoning model. Whole asm programs plus reasoning are long. Lower it if your server rejects requests above its context size |
 | `--parallel` | `1` | Concurrent requests in the accuracy suites. Faster overall, but per-request tok/s is no longer clean |
-| `--coding-tasks` | all | e.g. `order_book` to run only the long-horizon task |
+| `--coding-level` | `expert` | `expert` = 7 asm tasks + the asm VM + linker + order book, `standard` = the original 12 Python tasks + order book, `mixed` = all of them |
+| `--coding-tasks` | by level | e.g. `asm_vm,order_book` to run only the long-horizon tasks (overrides `--coding-level`) |
 | `--legal-level` | `expert` | `expert` = deal rooms, `hard` = the earlier deal bundles, `standard` = the original single contracts, `mixed` = rotate all three |
 | `--medical-level` | `expert` | `expert` = protocol simulations, `standard` = the earlier case families (acid–base, renal dosing, sodium, burns, heparin), `mixed` = alternate |
 | `--legal-seed` / `--legal-docs` / `--legal-size long` | `1` / `6` / standard | Fresh documents, more documents, or longer documents (+exhibits) |
@@ -148,24 +152,56 @@ Each run writes a folder under `results/` containing:
 
 ### Coding (`python3 bench.py list` shows all of them)
 
-`parse_duration`, `rate_limit`, `allocate_cents` (easy) · `dose_schedule`, `fifo_gains`, `renumber_clauses`, `redact_pii`, `task_scheduler`, `stack_vm` (medium) · `spreadsheet`, `json_query`, `unit_convert` (hard) · `order_book` (multi-stage).
+**Expert level (default).** These are the assembly tasks; each is a single reply containing a complete RV32 assembly program:
 
-The model gets only the specification. The hidden tests are never shown, except that failing cases are fed back on the fix attempt, the way a real developer would see them. The reported metrics are pass@1, pass with fixes, the share of hidden tests passed, tokens per attempt, decode tok/s while coding, and wall-clock time-to-solution.
+| Task | What the model writes | What tends to break |
+|---|---|---|
+| `bignum` | `bn_mul`, `bn_to_dec`, `bn_from_dec` on little-endian word arrays | carries across words, `mulhu`, repeated division by 10^9, overflow detection |
+| `utf8` | strict UTF-8 ↔ UTF-16 transcoder | overlong forms, surrogates, error positions, the output-capacity protocol |
+| `format` | `snprintf`-style formatter: flags `-0+ #`, width, precision, `*`, `d u x X c s %` | INT_MIN, precision vs zero-padding, truncation with a correct return length |
+| `lz_decode` | LZ77-style decoder with a preset dictionary | overlapping copies, varint limits, the order of error checks |
+| `msort` | stable merge sort calling a comparator through a function pointer | the calling convention around callbacks (the harness trashes caller-saved registers), stability, a comparison budget that rules out quadratic sorts |
+| `hashmap` | hash map with exact slot layout, FNV-1a, tombstones, resizing, `malloc`/`free` | tombstone reuse, rehash rules, leaks, double frees, keys the caller frees after each call |
+| `rangeset_patch` | **maintenance:** given an existing asm module, change its struct layout, change merge semantics, fix a bug described only by its symptom, and add a function | breaking the code paths that weren't asked about |
 
-#### Long-horizon task: `order_book`
+There is also a Python task, `linker`: a static linker for RV32 objects (layout, strong/weak/local symbols, 10 relocation types including split immediates and `PCREL_LO12` pairs). It reasons about machine code without being written in asm.
 
-One conversation, five stages. Stage 1 asks for a limit-order matching engine. Each later message is a change request in the same chat, and the model must reply with the complete updated module:
+The two long-horizon tasks also run at expert level: `asm_vm` (below) and `order_book`.
 
-1. Limit orders, cancel, book snapshot, validation order, price-time priority
-2. Market orders, plus GTC / IOC / FOK time-in-force
-3. Modify, with rules for when an order keeps its queue priority and when it re-enters and may trade
-4. Stop orders that activate after a trade and cascade in FIFO order
-5. Iceberg orders (hidden quantity, refresh to the back of the queue) and self-trade prevention
+**Standard level** (`--coding-level standard`): `parse_duration`, `rate_limit`, `allocate_cents` (easy) · `dose_schedule`, `fifo_gains`, `renumber_clauses`, `redact_pii`, `task_scheduler`, `stack_vm` (medium) · `spreadsheet`, `json_query`, `unit_convert` (hard) · `order_book` (multi-stage). Most capable models now solve nearly all of these, which is why they are no longer the default.
 
-After every stage the bench runs the tests for that stage **and for all earlier ones**. Each stage gets the usual fix attempts. The report shows, per stage, whether the new tests passed, how many earlier tests still pass, and any **regressions**: an earlier test that passed at the end of its own stage and fails later. The headline numbers are stages solved, the share of all tests passing at the end, regression events, and tests still regressed at the end. The conversation grows to roughly 15K tokens by stage 5, so this also exercises long-context coding. It isn't part of `--quick`; to run it on its own:
+The model gets only the specification. The hidden tests are never shown, except that failing cases are fed back on the fix attempt, the way a real developer would see them. The reported metrics are pass@1, pass with fixes, the share of hidden tests passed (first try and after fixes), split by language, plus tokens per attempt, decode tok/s while coding, and wall-clock time-to-solution.
+
+#### How assembly is run
+
+The bench includes a small two-pass assembler and an RV32IM emulator in pure Python (`llmbench/rv32.py`), so nothing needs to be installed and the generated code never runs natively. It accepts GNU syntax: labels, numeric local labels, `.equ`, `.macro`/`.rept`/`.irp`, data directives, `%hi`/`%lo`/`%pcrel_hi`, and the usual pseudo-instructions (`li`, `la`, `call`, `ret`, `mv`, `beqz`, …). The prompt states the rules, and the harness enforces them:
+
+- **ILP32 calling convention.** `s0`–`s11`, `gp`, `tp` and `sp` must be preserved, and they hold canary values to check that. Caller-saved registers start as poison. Host callbacks (comparators, `malloc`/`free`, the VM's host function) clobber every caller-saved register, including `ra`, and require `sp` to be 16-byte aligned.
+- **Memory.** Inputs are read-only, every buffer has unmapped guard bytes on both sides, the null page and the caller's frame are unmapped, and misaligned word or halfword accesses fault. A freed buffer can't be touched again.
+- **Limits.** Each call has an instruction budget (a few million steps), so an infinite loop fails quickly.
+
+Errors come back as the faulting address, which buffer it belongs to, and the source line. Assembler errors include hints when a model uses x86, ARM, RV64 or Zbb instructions.
+
+#### Long-horizon tasks: `asm_vm` and `order_book`
+
+One conversation, five stages per task. Stage 1 gives the spec. Each later message is a change request in the same chat, and the model must reply with the complete updated program.
+
+`asm_vm`, a bytecode virtual machine in RV32 assembly:
+
+1. Stack machine: arithmetic with C semantics (INT_MIN / -1), jumps, unaligned immediates, status codes with a fixed check order
+2. Fuel and step counting, CALL/RET with per-frame locals and a depth limit
+3. A bounds-checked byte memory with unaligned 32-bit loads and stores and overflow-safe bounds checks
+4. Host calls through a function pointer that clobbers registers and reads the VM state, so state must be written back first
+5. Structured exceptions: TRY/THROW handlers that catch errors from every earlier stage and unwind call frames and the operand stack
+
+Context is bounded: from stage 2 on, older versions of the program are replaced by a placeholder, so the model works from the latest version and the change requests.
+
+`order_book`, a Python order-matching engine: (1) limit orders, cancel, book snapshot, price-time priority; (2) market orders and GTC/IOC/FOK; (3) modify with queue-priority rules; (4) cascading stop orders; (5) iceberg orders and self-trade prevention. It keeps the full conversation, which grows to about 15K tokens by stage 5.
+
+After every stage the bench runs the tests for that stage **and for all earlier ones**. Each stage gets the usual fix attempts. The report shows, per stage, whether the new tests passed, how many earlier tests still pass, and any **regressions**: an earlier test that passed at the end of its own stage and fails later. The headline numbers are stages solved, the share of all tests passing at the end, regression events, and tests still regressed at the end. Neither task is part of `--quick`. To run them on their own:
 
 ```bash
-python3 bench.py run --suites coding --coding-tasks order_book
+python3 bench.py run --suites coding --coding-tasks asm_vm,order_book
 ```
 
 Generated code runs under `python3 -I` in a temp directory, with a scrubbed environment (no API keys or HOME), a CPU-time limit and per-test timeouts. That is **isolation, not a security sandbox**. The code comes from your own local model, but if that worries you, run the bench in a VM or container.
@@ -300,6 +336,8 @@ Drop a file named `llmbench/data/coding/tNN_name.py` with `TASK`, `PROMPT`, `REF
 
 For a multi-stage task, also define `STAGES` (a list of `{"prompt": ...}` for stages 2 onward), prefix every case name with its stage (`"s1:..."`, `"s2:..."`), and make `REFERENCE` the final-stage solution. Each stage must be a superset of the last, so the final reference passes every stage's tests. `t13_order_book.py` is the example.
 
+For an assembly task, set `LANG = "rv32"` and `SYMBOLS` (the labels the program must define), and write `REFERENCE` in assembly. Each case's callable receives an assembled `Program`: use `prog.machine()` to allocate buffers (`alloc`, `put`), bind callbacks (`host`, or `bind` for names in `EXTERNS`), and `call("fn", *args)`. Optional settings are `STEPS` (instruction budget per call), `CASE_TIMEOUT`, `CONTEXT = "latest"` for staged tasks, and `"levels"` in `TASK` (default `("standard",)`). The selftest also checks that a stub program returning 0 fails almost every case. `t21_bignum.py` and `t28_asm_vm.py` are examples.
+
 ## Runtime
 
-How long a run takes depends mostly on how much the model thinks. The expert medical cases and legal deal rooms make reasoning models think for much longer, often several thousand tokens per item. As an unmeasured rough guide, the full suite generates around 250–450K tokens with a reasoning model: about 45–75 minutes at 100 tok/s. The long-horizon coding task alone is about a quarter of that, because every stage re-sends the growing conversation and gets a full module back. `--quick` skips it and is about a fifth of a full run. Use `--parallel 4` with Splash to cut the time on accuracy suites when you don't need clean per-request speed numbers.
+How long a run takes depends mostly on how much the model thinks. The expert medical cases, legal deal rooms and asm tasks make reasoning models think for much longer, often several thousand tokens per item. As an unmeasured rough guide, the full suite generates around 350–600K tokens with a reasoning model: about 1–1.5 hours at 100 tok/s. Expert coding is the biggest part. Every asm reply is a whole program (the VM's later stages run to several hundred lines), and the two long-horizon tasks re-send code at every stage. `--quick` skips the long-horizon tasks and runs three expert coding tasks (`bignum`, `msort`, `linker`). It takes about a fifth of a full run. Use `--parallel 4` with Splash to cut the time on accuracy suites when you don't need clean per-request speed numbers.

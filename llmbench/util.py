@@ -51,6 +51,35 @@ def extract_code(text: str, entry: str) -> str:
     return max(pool, key=len)
 
 
+_ASM_LANGS = {"asm", "s", "riscv", "risc-v", "riscv32", "rv32", "gas", "assembly", "nasm", "armasm", "x86asm",
+              "mips", "text", "plaintext", ""}
+
+
+def extract_asm(text: str, symbols) -> str:
+    """Pick the assembly code block that defines the required labels; fall back sensibly.
+
+    If the program was split over several asm blocks and only their concatenation defines every
+    required label, the concatenation is used.
+    """
+    symbols = list(symbols)
+    blocks = [(lang.lower(), body) for lang, body in _FENCE_RE.findall(text)]
+    if not blocks:
+        m = re.search(r"```[^\n]*\n(.*)", text, re.S)
+        return m.group(1) if m else text
+
+    def count(body):
+        return sum(1 for s in symbols if re.search(rf"(^|[\s;:]){re.escape(s)}\s*:", body, re.M))
+
+    asm = [b for lang, b in blocks if lang in _ASM_LANGS] or [b for _, b in blocks]
+    for b in reversed(asm):
+        if count(b) == len(symbols):
+            return b
+    joined = "\n".join(asm)
+    if len(asm) > 1 and count(joined) == len(symbols):
+        return joined
+    return max(asm, key=lambda b: (count(b), len(b)))
+
+
 # ------------------------------------------------------------------ answers
 _ANSWER_RE = re.compile(r"ANSWER\s*[:：]\s*\**\s*\(?\s*([A-Za-z])\s*\)?(?![A-Za-z])", re.I)
 

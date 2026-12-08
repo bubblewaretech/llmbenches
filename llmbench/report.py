@@ -48,9 +48,23 @@ def headline(res: dict) -> list[tuple[str, str]]:
         for k, v in (sp.get("concurrency_aggregate_tps") or {}).items():
             rows.append((f"Aggregate tok/s, {k} parallel stream{'s' if str(k) != '1' else ''}", _fmt(v)))
     if co and co.get("tasks"):
+        if co.get("level"):
+            rows.append(("Coding level", co["level"]))
         rows.append(("Coding pass@1", f"{co.get('solved_first_try')}/{co.get('tasks')} ({_fmt(co.get('pass_at_1_pct'), '%')})"))
         rows.append(("Coding solved incl. fix attempts", f"{co.get('solved_with_fixes')}/{co.get('tasks')} ({_fmt(co.get('pass_with_fixes_pct'), '%')})"))
         rows.append(("Coding hidden tests passed (1st try)", _fmt(co.get("tests_passed_first_try_pct"), "%")))
+        if co.get("tests_passed_final_pct") is not None:
+            rows.append(("Coding hidden tests passed (after fixes)", _fmt(co.get("tests_passed_final_pct"), "%")))
+        langs = co.get("by_lang") or {}
+        if len(langs) > 1 or "asm" in langs:
+            for lang, d in langs.items():
+                label = "RV32 asm" if lang == "asm" else lang.capitalize()
+                rows.append((f"Coding {label}: solved 1st try / with fixes",
+                             f"{d['solved_first_try']}/{d['tasks']} / {d['solved']}/{d['tasks']}"))
+                rows.append((f"Coding {label}: hidden tests 1st try / final",
+                             f"{_fmt(d['tests_first_try_pct'], '%')} / {_fmt(d['tests_final_pct'], '%')}"))
+        if co.get("truncated_responses"):
+            rows.append(("Coding responses cut off at max tokens", str(co["truncated_responses"])))
         rows.append(("Coding decode speed (tok/s, median)", _fmt(co.get("median_decode_tps"))))
         rows.append(("Coding median time-to-solution (s)", _fmt(co.get("median_time_to_solution_s"))))
     for lh in (co or {}).get("long_horizon") or []:
@@ -103,11 +117,12 @@ def summary_markdown(res: dict) -> str:
     co = res.get("coding")
     single = [it for it in (co or {}).get("items", []) if it.get("kind") != "staged"]
     if single:
-        out += ["", "## Coding tasks", "", "| Task | Difficulty | 1st try | Solved | Tokens | tok/s | Time to solution (s) |",
-                "|---|---|---|---|---|---|---|"]
+        out += ["", "## Coding tasks", "", "| Task | Lang | Difficulty | 1st try | Final | Solved | Tokens | tok/s | Time to solution (s) |",
+                "|---|---|---|---|---|---|---|---|---|"]
         for it in single:
             a0 = it["attempts"][0]["metrics"]
-            out.append(f"| {it['id']} | {it['difficulty']} | {it['first_try_tests']} | "
+            out.append(f"| {it['id']} | {it.get('lang', 'python')} | {it['difficulty']} | {it['first_try_tests']} | "
+                       f"{it.get('final_tests', it['first_try_tests'])} | "
                        f"{'yes (attempt ' + str(it['solved_at_attempt']) + ')' if it['solved'] else 'no'} | "
                        f"{a0['completion_tokens']} | {_fmt(a0['decode_tps'])} | {_fmt(it['time_to_solution_s'])} |")
     for it in [it for it in (co or {}).get("items", []) if it.get("kind") == "staged"]:

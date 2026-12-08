@@ -11,6 +11,7 @@ TASK = {
     "title": "Order-matching engine, 5 stages of change requests (long-horizon / drift)",
     "difficulty": "multi-stage",
     "entry_point": "process",
+    "levels": ("standard", "expert"),
 }
 
 PROMPT = r'''

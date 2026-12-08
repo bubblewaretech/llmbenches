@@ -45,8 +45,9 @@ class Config:
     concurrency_tokens: int = 256
     # coding
     coding_tasks: list = field(default_factory=list)
+    coding_level: str = "expert"       # expert (mostly RV32 assembly) | standard (Python) | mixed
     fix_attempts: int = 1
-    coding_max_tokens: int = 16384
+    coding_max_tokens: int = 32768     # whole-program asm replies are long; reasoning models need headroom
     # medical
     medical_file: str | None = None
     shuffle_options: bool = True
@@ -160,6 +161,7 @@ def cmd_run(a) -> int:
         suites=[s.strip() for s in a.suites.split(",")] if a.suites != "all" else list(ALL_SUITES),
         quick=a.quick, limit=a.limit, parallel=a.parallel, out=a.out, tag=a.tag,
         fix_attempts=a.fix_attempts, coding_tasks=[t for t in (a.coding_tasks or "").split(",") if t],
+        coding_level=a.coding_level,
         medical_file=a.medical_file, shuffle_options=not a.no_shuffle, medical_cases=a.medical_cases,
         medical_seed=a.medical_seed, medical_level=a.medical_level, legal_level=a.legal_level,
         legal_docs=a.legal_docs, legal_seed=a.legal_seed, legal_size=a.legal_size,
@@ -212,13 +214,12 @@ def cmd_compare(a) -> int:
 def cmd_list(a) -> int:
     from .suites import coding, legal, medical, medical_cases
 
-    print("Coding tasks:")
+    print("Coding tasks (levels: expert = default, standard, mixed = all):")
     for t in coding.load_tasks():
-        if coding.is_staged(t):
-            print(f"  {t.TASK['id']:<18} {t.TASK['difficulty']:<11} {len(t.CASES):>3} hidden tests over "
-                  f"{len(t.STAGES)} stages  {t.TASK['title']}")
-        else:
-            print(f"  {t.TASK['id']:<18} {t.TASK['difficulty']:<11} {len(t.CASES):>3} hidden tests  {t.TASK['title']}")
+        lv = "+".join(coding.level_of(t))
+        stages = f" over {len(t.STAGES)} stages" if coding.is_staged(t) else ""
+        print(f"  {t.TASK['id']:<16} {coding.lang_of(t):<6} {lv:<16} {len(t.CASES):>3} hidden tests{stages:<15} "
+              f"{t.TASK['title']}")
     qs = medical.load_questions()
     cats: dict = {}
     for q in qs:
@@ -274,10 +275,16 @@ def cmd_selftest(a) -> int:
         print(("  PASS  " if cond else "  FAIL  ") + msg)
         ok = ok and bool(cond)
 
-    print("1. Coding reference solutions vs hidden tests")
+    print("1. Coding reference solutions vs hidden tests (and stub programs must fail)")
     for t in coding.load_tasks():
         r = coding.run_tests(t, t.REFERENCE)
-        check(r["passed"] == r["total"], f"{t.TASK['id']}: {r['passed']}/{r['total']}")
+        check(r["passed"] == r["total"], f"{t.TASK['id']} [{coding.lang_of(t)}]: {r['passed']}/{r['total']}")
+    for t in [t for t in coding.load_tasks() if coding.is_asm(t)]:
+        n = len(t.STAGES) if coding.is_staged(t) else None
+        stub = "    .text\n" + "".join(f"    .globl {s}\n{s}:\n    li a0, 0\n    ret\n" for s in coding.symbols_of(t, n))
+        r = coding.run_tests(t, stub, stage=n)
+        # a few identity cases (empty / already sorted input) are legitimately passed by a no-op
+        check(r["passed"] <= 0.25 * r["total"], f"{t.TASK['id']}: return-0 stub passes {r['passed']}/{r['total']}")
 
     print("2. Medical question bank and generated cases")
     qs = medical.load_questions()
@@ -334,15 +341,21 @@ def cmd_selftest(a) -> int:
     cfg = Config(base_url=url, contexts=[512, 2048], decode_tokens=128, decode_repeats=1, prefill_repeats=1,
                  concurrency=[1, 2], concurrency_tokens=64, legal_docs=6, legal_level="mixed", medical_cases=10,
                  medical_level="mixed", out="")
+    cfg.coding_level = "mixed"
     res = run_bench(cfg, RunCtx(None, verbose=a.verbose))
     srv.shutdown()
     co, me, le = res["coding"]["summary"], res["medical"]["summary"], res["legal"]["summary"]
     check(res["speed"]["summary"]["decode_tps"] is not None, f"speed: decode {res['speed']['summary']['decode_tps']} tok/s measured")
     check(res["speed"]["cached"]["cached_tokens"], "speed: cached-prefix replay detected")
-    check(co["pass_at_1_pct"] == 100.0, f"coding pass@1 = {co['pass_at_1_pct']}%")
-    lh = (co.get("long_horizon") or [{}])[0]
-    check(lh.get("stages_solved") == lh.get("stages_total") and lh.get("regression_events") == 0,
-          f"long-horizon task: {lh.get('stages_solved')}/{lh.get('stages_total')} stages, {lh.get('regression_events')} regressions")
+    langs = ", ".join(f"{k}: {v['tasks']}" for k, v in co["by_lang"].items())
+    check(co["pass_at_1_pct"] == 100.0, f"coding pass@1 = {co['pass_at_1_pct']}% over {co['tasks']} single-shot tasks ({langs})")
+    check(set(co["by_lang"]) == {"python", "asm"}, "coding covers python and RV32 assembly tasks")
+    lhs = co.get("long_horizon") or []
+    check(len(lhs) >= 2, f"{len(lhs)} long-horizon tasks ran ({', '.join(lh['id'] for lh in lhs)})")
+    for lh in lhs:
+        check(lh.get("stages_solved") == lh.get("stages_total") and lh.get("regression_events") == 0,
+              f"long-horizon {lh['id']}: {lh.get('stages_solved')}/{lh.get('stages_total')} stages, "
+              f"{lh.get('regression_events')} regressions")
     check(me["accuracy_pct"] == 100.0, f"medical bank accuracy = {me['accuracy_pct']}%")
     check((me.get("cases") or {}).get("accuracy_pct") == 100.0, f"medical cases accuracy = {(me.get('cases') or {}).get('accuracy_pct')}%")
     check(le["accuracy_pct"] == 100.0 and set(le["by_family"]) == {"dealroom", "bundle", "msa", "employment"},
@@ -351,11 +364,12 @@ def cmd_selftest(a) -> int:
     print("5. End-to-end against mock server (garbage mode: must score ~0, no crash)")
     srv, url = mock_server.start("garbage")
     cfg = Config(base_url=url, suites=["coding", "medical", "legal"], quick=True, fix_attempts=1, out="",
-                 coding_tasks=["parse_duration", "order_book"])
+                 coding_tasks=["parse_duration", "order_book", "bignum", "asm_vm", "linker"])
     res = run_bench(cfg, RunCtx(None, verbose=a.verbose))
     srv.shutdown()
     co = res["coding"]["summary"]
-    check(co["solved_with_fixes"] == 0 and co["long_horizon"][0]["stages_solved"] == 0, "coding solves nothing")
+    check(co["solved_with_fixes"] == 0 and all(lh["stages_solved"] == 0 for lh in co["long_horizon"]),
+          "coding solves nothing (python, asm, staged python, staged asm)")
     check(res["medical"]["summary"]["correct"] == 0 and res["medical"]["summary"]["cases"]["fields_correct"] == 0,
           "medical scores 0")
     check((res["legal"]["summary"]["accuracy_pct"] or 0) == 0, "legal scores 0")
@@ -465,13 +479,16 @@ def main(argv=None) -> int:
                         "briefly; oMLX: off)")
     r.add_argument("--no-think", action="store_true", help="also send chat_template_kwargs.enable_thinking=false")
     r.add_argument("--extra-body", help="JSON merged into every request body, e.g. '{\"top_p\":0.95}'")
-    r.add_argument("--max-tokens", type=int, help="max output tokens for accuracy suites (default 16384 coding / 8192 others)")
+    r.add_argument("--max-tokens", type=int, help="max output tokens for accuracy suites (default 32768 coding / 16384 others)")
     r.add_argument("--timeout", type=float, default=1800.0)
     r.add_argument("--contexts", help="speed: prompt sizes, e.g. 1k,4k,16k,32k (default 1k,4k,16k)")
     r.add_argument("--concurrency", help="speed: parallel stream counts, e.g. 1,2,4,8 (default 1,2,4)")
     r.add_argument("--decode-tokens", type=int, help="speed: tokens generated per decode run (default 512)")
     r.add_argument("--fix-attempts", type=int, default=1, help="coding: retries with test feedback (default 1, 0 = pass@1 only)")
-    r.add_argument("--coding-tasks", help="coding: comma list of task ids")
+    r.add_argument("--coding-tasks", help="coding: comma list of task ids (overrides --coding-level)")
+    r.add_argument("--coding-level", choices=["expert", "standard", "mixed"], default="expert",
+                   help="coding: expert = mostly RV32 assembly + hard Python (default); standard = the original "
+                        "Python tasks; mixed = all")
     r.add_argument("--medical-file", help="medical: your own .json/.jsonl question file")
     r.add_argument("--no-shuffle", action="store_true", help="medical: keep original option order")
     r.add_argument("--medical-cases", type=int, help="medical: number of generated multi-step cases (default 10, quick 5, 0 = none)")
