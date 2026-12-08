@@ -4,8 +4,10 @@
    textbook answer is wrong because of one detail in the vignette), select-all-that-apply scored as an
    exact set, multi-step calculations, abstention items (the needed value is missing - or present but
    buried), and fabricated-entity / false-premise traps. Options are shuffled per seed.
-2. Generated clinical cases (medical_cases.py): multi-step calculations and protocol application with
-   fresh numbers for every --medical-seed, answered as JSON and scored field by field.
+2. Generated clinical cases, answered as JSON and scored field by field, with fresh cases for every
+   --medical-seed. --medical-level expert (default, medical_expert.py): step-by-step protocol simulations
+   with per-case constants (infusion PK, anti-Xa heparin, DKA insulin, naive-Bayes differential, fictional
+   formulary). --medical-level standard (medical_cases.py): the earlier multi-step calculation families.
 
 The original v1 bank (54 easier questions) is kept in data/medical/questions_v1.json and can be run
 with --medical-file. --medical-file also accepts your own JSON/JSONL, or MedQA-style JSONL.
@@ -20,7 +22,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ..util import extract_json, extract_letter, extract_number, mean, median, pct, rnd, stable_hash
+from ..util import extract_json, extract_letter, extract_number, mean, median, near_miss, pct, rnd, stable_hash
 from . import medical_cases
 
 DATA = Path(__file__).resolve().parent.parent / "data" / "medical" / "questions.json"
@@ -36,7 +38,7 @@ QUICK_IDS = [
 ]
 DEFAULT_CASES, QUICK_CASES = 10, 5
 
-_CASE_ORACLE: dict[str, dict] = {}  # case-text hash -> answers (selftest mock server only)
+_CASE_ORACLE: dict[str, dict] = {}  # case-text hash -> case (selftest mock server only)
 
 
 # ----------------------------------------------------------------- question bank
@@ -148,12 +150,13 @@ def build_cases(cfg) -> list[dict]:
     n = cfg.medical_cases
     if n is None:
         n = QUICK_CASES if cfg.quick else DEFAULT_CASES
-    return [medical_cases.generate(i, cfg.medical_seed) for i in range(n)]
+    level = getattr(cfg, "medical_level", "expert")
+    return [medical_cases.generate(i, cfg.medical_seed, level) for i in range(n)]
 
 
 def _run_case(client, cfg, ctx, case: dict) -> dict:
     prompt = medical_cases.build_prompt(case)
-    _CASE_ORACLE[hashlib.sha256(case["text"].encode()).hexdigest()] = case["answers"]
+    _CASE_ORACLE[hashlib.sha256(case["text"].encode()).hexdigest()] = case
     messages = [{"role": "system", "content": CASE_SYSTEM}, {"role": "user", "content": prompt}]
     r = client.chat(messages, max_tokens=cfg.medical_max_tokens)
     ctx.transcript("medical", case["case_id"], messages, r)
@@ -233,23 +236,30 @@ def summarize(items: list, wall: float | None = None) -> dict:
     return out
 
 
-def oracle(messages: list[dict]) -> str | None:
-    """Mock-server answer for selftest."""
+def oracle(messages: list[dict], wrong: bool = False) -> str | None:
+    """Mock-server answer for selftest. wrong=True gives plausible, well-formatted wrong answers."""
     text = messages[-1]["content"]
     m = re.search(r"<case>\n(.*)\n</case>", text, re.S)
     if m:
-        ans = _CASE_ORACLE.get(hashlib.sha256(m.group(1).encode()).hexdigest())
-        return None if ans is None else "Working...\n```json\n" + json.dumps(ans) + "\n```"
+        case = _CASE_ORACLE.get(hashlib.sha256(m.group(1).encode()).hexdigest())
+        if case is None:
+            return None
+        ans = case["answers"]
+        if wrong:
+            ans = {k: near_miss(t, ans[k]) for k, t, _ in case["questions"]}
+        return "Working...\n```json\n" + json.dumps(ans) + "\n```"
     for q in load_questions():
         if q["question"] in text:
             if q["type"] == "numeric":
-                return f"Working...\nANSWER: {q['answer']}"
+                return f"Working...\nANSWER: {near_miss('number', q['answer']) if wrong else q['answer']}"
             keys = q["answer"] if q["type"] == "sata" else [q["answer"]]
             want = {q["options"][LETTERS.index(k)] for k in keys}
-            got = []
+            got, other = [], []
             for line in text.splitlines():
                 mm = re.match(r"([A-J])\) (.*)$", line)
-                if mm and mm.group(2) in want:
-                    got.append(mm.group(1))
+                if mm:
+                    (got if mm.group(2) in want else other).append(mm.group(1))
+            if wrong:   # MCQ: a wrong option; SATA: the right set minus one, or plus a wrong one
+                got = [other[0]] if q["type"] == "mcq" else (got[1:] if len(got) > 1 else got + other[:1])
             return "Reasoning...\nANSWER: " + ", ".join(sorted(got))
     return None

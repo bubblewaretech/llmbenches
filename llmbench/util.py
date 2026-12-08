@@ -158,3 +158,24 @@ def _loads_lenient(s: str):
 def slugify(s: str, maxlen: int = 60) -> str:
     s = re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-")
     return s[:maxlen] or "model"
+
+
+def near_miss(typ: str, value):
+    """A plausible but wrong answer of the right type (selftest 'near-miss' mode)."""
+    import datetime as _dt
+    if isinstance(value, bool):
+        return not value
+    if value in ("NOT_STATED", "UNCAPPED", "NOT_PERMITTED"):
+        return 12345
+    if typ.startswith("enum:"):
+        return next(o for o in typ[5:].split("|") if o != value)
+    if isinstance(value, list):
+        return [] if value else ["9.9"]
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return (_dt.date.fromisoformat(value) + _dt.timedelta(days=1)).isoformat()
+    if isinstance(value, str) and re.fullmatch(r"\d{2}:\d{2}", value):
+        h, m = value.split(":")
+        return f"{(int(h) + 1) % 24:02d}:{m}"
+    if isinstance(value, (int, float)):
+        return round(value * 1.25 + 3, 2)
+    return "Not " + str(value)

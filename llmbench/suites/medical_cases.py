@@ -1,4 +1,6 @@
-"""Procedurally generated multi-step clinical cases with exact answer keys.
+"""Procedurally generated multi-step clinical cases with exact answer keys (standard level).
+
+The default expert level lives in medical_expert.py; generate() serves both.
 
 Every case is fully determined by (family, seed), so a new --medical-seed gives cases no model has
 seen. Each case chains several steps, so one slip propagates, and each family plants traps:
@@ -530,10 +532,24 @@ GENERATORS = {"acid_base": gen_acid_base, "renal_dosing": gen_renal_dosing, "sod
               "burns": gen_burns, "heparin": gen_heparin}
 
 
-def generate(index: int, base_seed: int = 1) -> dict:
+LEVELS = ("expert", "standard", "mixed")
+
+
+def families(level: str = "expert") -> list[str]:
+    from .medical_expert import EXPERT_FAMILIES
+    if level == "standard":
+        return list(FAMILIES)
+    if level == "mixed":   # alternate expert and standard families
+        return [f for pair in zip(EXPERT_FAMILIES, FAMILIES) for f in pair]
+    return list(EXPERT_FAMILIES)
+
+
+def generate(index: int, base_seed: int = 1, level: str = "expert") -> dict:
     """Case #index of a run: families rotate, each case gets its own seed."""
-    fam = FAMILIES[index % len(FAMILIES)]
-    return GENERATORS[fam](base_seed + index)
+    from .medical_expert import EXPERT_GENERATORS
+    fams = families(level)
+    fam = fams[index % len(fams)]
+    return {**GENERATORS, **EXPERT_GENERATORS}[fam](base_seed + index)
 
 
 # ====================================================================== scoring
@@ -576,7 +592,8 @@ def score_field(typ: str, expected, got, tol=(0, 0)) -> float:
     if got is None:
         return 0.0
     if typ.startswith("enum:"):
-        return 1.0 if str(got).strip().upper().replace(" ", "_").replace("-", "_") == expected else 0.0
+        norm = lambda v: str(v).strip().upper().replace(" ", "_").replace("-", "_")  # noqa: E731
+        return 1.0 if norm(got) == norm(expected) else 0.0
     if typ == "boolean":
         if isinstance(got, str):
             got = {"true": True, "yes": True, "false": False, "no": False}.get(got.strip().lower())

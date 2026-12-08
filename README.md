@@ -6,8 +6,8 @@ A benchmark for local LLMs that measures **inference speed** together with **acc
 |---|---|---|
 | `speed` | Decode tok/s, cold prefill tok/s and TTFT at 1K/4K/16K prompts, cached-prefix TTFT, aggregate throughput with 1/2/4 parallel streams | Client-side timing of the token stream, plus server-reported `timings` when available (Splash, llama-server) |
 | `coding` | 12 original Python tasks (easy → hard, 237 hidden tests), plus one **long-horizon** task: an order-matching engine built over 5 follow-up change requests in one chat (56 tests). Also reports generation speed and time-to-solution | Code runs in an isolated subprocess against hidden tests. pass@1, then one fix attempt using test feedback. The long-horizon task re-runs every earlier stage's tests after each stage and counts **regressions** (drift) |
-| `medical` | A 37-item bank of hard question types (contraindication flips, select-all-that-apply, abstention, fabricated entities), plus **procedurally generated multi-step cases** (acid–base, renal dosing, sodium correction, burns resuscitation, heparin nomogram) | Bank: exact letter / letter-set match on shuffled options, or a number within tolerance. Cases: every field of a JSON answer is checked against a key computed from the case's own numbers |
-| `legal` | Review of generated **deal bundles** (term sheet, MSA, Order Form, DPA, two amendments; about 3.5K tokens): precedence across documents, executed vs unexecuted amendments, fee escalation and liability-cap arithmetic, business-day notice deadlines, scenario questions. The older single-contract set is still available with `--legal-level standard` | Structured JSON compared to an exact answer key, scored by category |
+| `medical` | **Generated expert cases**, where each case states its own protocol and the model must work through it step by step: multi-dose infusion pharmacokinetics, an anti-Xa heparin protocol, an hourly DKA insulin protocol, a naive-Bayes differential, and drug interactions in a fictional formulary. Plus a 37-item bank of hard question types | Cases: every field of a JSON answer is checked against a key computed from the case's own numbers. Bank: exact letter / letter-set match on shuffled options, or a number within tolerance |
+| `legal` | **Generated deal rooms** (MSA, Order Form, four amendments, schedules and business records; about 9K tokens) with 21 questions. Answers need several documents, several rules and arithmetic: CPI escalation, graduated usage, aggregate liability caps, SLA credits, deemed receipt across time zones, cure and termination, renewal deadlines, affiliates through an ownership chart, amendment validity | Structured JSON compared to an exact answer key, scored by category, plus the number of fully correct documents |
 
 No dependencies: it uses only the Python standard library (3.10+). It works with any **OpenAI-compatible** server, including Splash, oMLX, llama-server, LM Studio, Ollama (`/v1`), vLLM and MLX servers.
 
@@ -15,13 +15,16 @@ No dependencies: it uses only the Python standard library (3.10+). It works with
 
 - **Coding tasks are written as specifications, not well-known puzzles.** You won't find a LeetCode/HumanEval/MBPP clone here. Every task has deliberate traps that a memorized solution misses: exact integer or Decimal arithmetic where floats fail, C-style vs Python integer division, banker's rounding applied once per sale, pre-order vs BFS traversal, simultaneous vs chained replacements, `true != 1`, and validating before executing. A self-check confirms that naive solutions fail the trap tests.
 - **The long-horizon coding task tests drift, not recall.** Each stage adds a feature that interacts with the earlier ones (market/IOC/FOK orders, modify with priority rules, stop-order cascades, iceberg orders, self-trade prevention). The model must return the whole updated module every time, and an earlier test that breaks later counts as a regression.
-- **Medical cases are generated from a seed.** Change `--medical-seed` and you get vignettes no model has seen. Every answer is computed from the numbers shown (after unit conversion, with lb, ft/in, µmol/L and SI-unit variants), and values are kept away from decision thresholds, so the key doesn't depend on which textbook convention a model learned. Each case needs 5–9 chained steps, and every field is scored separately.
+- **Medical cases are generated from a seed, and their protocols are too.** Change `--medical-seed` and you get cases no model has seen. Each case states its own protocol: thresholds, adjustment steps, rounding rules, rate floors, persistence windows. The constants are randomized, so they differ from textbook values and a remembered default gives the wrong answer. Most families are step-by-step simulations (a run of anti-Xa levels, ten hours of insulin and potassium, a dosing record with a late dose and a held dose), so one slip carries through every later answer. Traps are planted deliberately: absent findings that must count in Bayes, a stopped drug whose inhibition is still active, a line-change pause that must not be counted as a protocol hold. A selftest checks every key against an independent re-derivation.
 - **The medical bank targets what saturated benchmarks miss.** The bank was written for this bench and isn't copied from MedQA or USMLE banks. A familiar vignette has one detail that flips the usual answer. Select-all-that-apply items score only the exact set. Abstention items ask the model to say "cannot be determined" when a value is truly missing, but not when it is only buried in the vignette. Other items use fabricated drugs, scores and guidelines, or a false premise. Options are re-shuffled with a seed, so memorized letter keys don't help.
-- **Legal bundles are generated procedurally from a seed.** Change `--legal-seed` and you get deals no model has ever seen. Answers depend on reading across documents: which document controls under that deal's precedence clause, whether Amendment 2 was actually signed by both parties, the fee in a given month after compounding escalations, and when a courier notice is deemed received given that deal's holiday list.
+- **Legal deal rooms are generated procedurally from a seed.** Change `--legal-seed` and you get deals no model has ever seen. No single clause gives an answer. The General Cap needs the multiplier in force on the incident date (Amendment No. 3 rewrote Amendment No. 1, but only from the next Contract Year), 12 months of invoices, and earlier claims from the same Contract Year. Deemed receipt needs a UTC timestamp converted to the recipient's local time, a 5 p.m. cutoff, and that city's closure days. An amendment signed by a "Director of Procurement" has no effect, because the MSA requires a Vice President or above. Decoys (a term sheet and an internal summary that is partly wrong) give tempting wrong numbers.
 
 ## Quick start (Splash + Inkling 2 Mini)
 
 python3 bench.py run --tag v2
+
+view against previous ones
+
 
 ```bash
 splash serve --model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M
@@ -41,7 +44,7 @@ python3 bench.py run --quick
 python3 bench.py run --tag baseline
 ```
 
-- `selftest` checks the bench itself in about 10 seconds, against a built-in mock server. No model is needed.
+- `selftest` checks the bench itself in about a minute, against a built-in mock server. No model is needed. It confirms that perfect answers score 100%, that nonsense scores 0, and that well-formatted answers which are slightly wrong also score 0, so scoring isn't lenient.
 - `run --quick` takes a subset of every suite and is a good first smoke test.
 - `run` is the full benchmark.
 
@@ -50,6 +53,17 @@ The model ID is read from `/v1/models`, so you don't have to pass it. Splash lis
 ```bash
 ssh -N -L 8000:127.0.0.1:8000 you@your-splash-mac
 ```
+
+## Tweaking seeds
+The seeds used are saved in each run's results.json, so you can always check which question set a result came from. To look at the questions behind a seed, run python3 bench.py show-doc 50 for a legal bundle or python3 bench.py show-case 0 --seed 7 for a medical case.
+
+eg `python3 bench.py run --tag qwen4B-35B-A3B-Q8-unsloth-spash --medical-seed 7 --legal-seed 50`
+
+with just agaainst medical egal
+eg `python3 bench.py run --suites medical,legal --medical-seed 5 --legal-seed 42 --tag qwen4B-35B-A3B-Q8-unsloth-spash-m7-l50`
+
+**note**
+    One thing to watch: the default --parallel 1 keeps the tok/s figures clean. If you only care about accuracy on a retest, --parallel 4 finishes much faster.  Though i didnt notice
 
 ## Quick start (oMLX)
 
@@ -87,8 +101,8 @@ python3 bench.py run [options]        run suites, write results/<time>_<model>[_
 python3 bench.py compare DIR [DIR..]  markdown table comparing runs
 python3 bench.py selftest [-v]        validate test suites + scoring against a mock server
 python3 bench.py list                 list coding tasks, medical bank/cases, legal docs
-python3 bench.py show-doc SEED        print a generated legal bundle + its answer key (--level standard, --prompt)
-python3 bench.py show-case INDEX      print a generated medical case + its answer key (--seed, --prompt)
+python3 bench.py show-doc SEED        print a generated legal deal room + its answer key (--level hard|standard, --prompt)
+python3 bench.py show-case INDEX      print a generated medical case + its answer key (--seed, --level, --prompt)
 ```
 
 Useful `run` options:
@@ -105,10 +119,11 @@ Useful `run` options:
 | `--contexts` | `1k,4k,16k` | Prefill test sizes; add `32k` to test long context |
 | `--concurrency` | `1,2,4` | Parallel streams for the batching test (Splash defaults to 4 lanes) |
 | `--fix-attempts` | `1` | Coding retries with failing-test feedback (`0` = pass@1 only) |
-| `--max-tokens` | 16384 coding / 8192 others | Raise this if `truncated_responses` > 0 for a heavy-reasoning model |
+| `--max-tokens` | 16384 | Raise this if `truncated_responses` > 0 for a heavy-reasoning model. Expert cases and deal rooms can need long reasoning |
 | `--parallel` | `1` | Concurrent requests in the accuracy suites. Faster overall, but per-request tok/s is no longer clean |
 | `--coding-tasks` | all | e.g. `order_book` to run only the long-horizon task |
-| `--legal-level` | `hard` | `hard` = deal bundles, `standard` = the original single contracts, `mixed` = alternate the two |
+| `--legal-level` | `expert` | `expert` = deal rooms, `hard` = the earlier deal bundles, `standard` = the original single contracts, `mixed` = rotate all three |
+| `--medical-level` | `expert` | `expert` = protocol simulations, `standard` = the earlier case families (acid–base, renal dosing, sodium, burns, heparin), `mixed` = alternate |
 | `--legal-seed` / `--legal-docs` / `--legal-size long` | `1` / `6` / standard | Fresh documents, more documents, or longer documents (+exhibits) |
 | `--medical-cases` / `--medical-seed` | `10` (quick: 5) / `1` | Number of generated cases, and the seed for fresh ones |
 | `--medical-file` | built-in | Your own question set (see below). `llmbench/data/medical/questions_v1.json` is the original, easier bank |
@@ -172,17 +187,19 @@ The medical suite has two parts, and the report scores them separately and as an
 
 Each item carries an explanation. Review the key for your own use case; this is a benchmark, not clinical guidance. The original 54-question bank is kept as `questions_v1.json` if you want to compare against earlier runs (`--medical-file llmbench/data/medical/questions_v1.json`).
 
-**Generated cases** (10 by default, 5 in `--quick`; the families rotate):
+**Generated cases, expert level** (the default; 10 per run, 5 in `--quick`; the families rotate):
 
-| Family | Fields the model must return |
+| Family | What the model must work through |
 |---|---|
-| `acid_base` | Anion gap, albumin-corrected gap, Winter's expected PaCO2, compensation, delta ratio, additional process, osmolal gap, likely cause |
-| `renal_dosing` | Ideal and dosing body weight (by the stated protocol), Cockcroft–Gault CrCl, dose and interval from the case's renal table |
-| `sodium` | Total body water, Adrogué–Madias change per litre, volumes and rates, whether a planned rate exceeds the correction limit |
-| `burns` | TBSA by rule of nines (superficial excluded), Parkland volume, rates after time elapsed and prehospital fluid, end time of the first period |
-| `heparin` | Bolus and rates by the case's weight-based nomogram over a series of aPTT results, holds, total bolus, next aPTT time |
+| `pk_infusion` | One-compartment kinetics with constant-rate infusions, using per-case constants for volume and elimination. The dosing record has a late dose and sometimes a held dose. Answers: concentration at a level time (superposing every dose), peak after the last dose, hours until the level falls below a threshold, steady-state peak of the intended regimen |
+| `anticoag` | Anti-Xa heparin protocol: dosing weight capped at a set weight, rebolus and rate changes in units/kg/h with pump rounding, holds, and a schedule that switches to 24 h after two therapeutic results. A line-change pause must not move the schedule. Answers include total units infused, computed over every rate segment |
+| `dka` | Hourly insulin protocol over 8–10 hours: potassium holds and resumption, KCl by band, a dextrose switch that halves the rate (with a floor), and adjustment rules that change once dextrose starts. Answers: rates, hours held, total insulin, total KCl |
+| `bayes_dx` | Naive-Bayes differential from a likelihood table, with priors given as cohort counts. Absent findings count; unassessed ones don't. Then a test result and a treat / test / stop decision |
+| `formulary` | Fictional drugs with CYP roles, QT points, renal rules, half-lives and tablet strengths. Rules cover enzyme-specific inhibition and induction, how long a stopped drug stays active, multiplied adjustments, capping and rounding down, and the new drug's effect on current drugs |
 
-Each case supplies its own reference values and protocol, so the test is applying them correctly, not remembering one hospital's protocol. To see a case and its key:
+`--medical-level standard` runs the earlier families (acid–base, renal dosing, sodium, burns, heparin), and `mixed` alternates the two.
+
+Each case supplies its own reference values and protocol, so the test is applying them correctly, not remembering one hospital's protocol. The question bank is fixed, so strong models may score near 100% on it; the generated cases are where most of the difficulty is. To see a case and its key:
 
 ```bash
 python3 bench.py show-case 0
@@ -200,9 +217,36 @@ The last line is MedQA-style JSONL.
 
 ### Legal document review
 
-#### Hard level (default): deal bundles
+#### Expert level (default): deal rooms
 
-Each bundle is one deal between a provider and a customer, sent with 16 questions, and the model must return a JSON object:
+Each deal room is one customer relationship, documented the way it would be in a real file. It is sent with 21 questions, and the model must return a JSON object:
+
+- two distractors: a non-binding **term sheet**, and Customer's **internal procurement summary**, which is not part of the Agreement and gets several points wrong;
+- the **MSA**, whose definitions change everyday meanings. Control means more than 50%, counted only through entities already Controlled. Business Days depend on the recipient's city. Fees are measured before service credits;
+- **Order Form No. 1**: platform fee, graduated usage bands, and a payment term that overrides the MSA only if it names the MSA section;
+- **four amendments, out of order**. No. 1 is valid. No. 2 is signed by someone whose title the MSA doesn't accept, so it has no effect. No. 3 rewrites part of No. 1, effective from the next Contract Year. No. 4 takes effect only once a fee is paid in full;
+- **schedules and records**: CPI index values, competitors, holiday calendars for both cities, the customer's ownership chart, monthly usage, the invoice ledger, availability with credit claims, Expansion Fee payments, a claims register, a correspondence log with UTC timestamps, an incident report and a proposed assignment.
+
+| Category | What it tests |
+|---|---|
+| `calculation` | Platform fee after CPI escalation clamped to a floor and ceiling (two years compounded), and Usage Fees on graduated bands with the amended rate |
+| `liability` | General Cap from 12 months of invoices with the multiplier in force on the incident date; Data Breach Cap; amounts still recoverable after earlier claims in the same Contract Year (one register entry is from another year); an uncapped carve-out |
+| `sla` | Credit tiers with exact boundaries, a 30-day claim window (late claims are forfeited), and a per-Contract-Year cap across a Contract Year boundary |
+| `amendments` | Which amendments are in effect on a date; when the conditional amendment took effect; the notice period in force when a notice was sent |
+| `notices` | Deemed receipt by hand (UTC converted to local time, 5 p.m. cutoff), by courier (2nd Business Day, with planted closure days), and by email (not effective); cure-period end rolling forward to a Business Day; whether a termination was effective |
+| `term` | Whether the non-renewal notice met the Section 14.1 deadline |
+| `corporate` | Affiliate status through the ownership chart (indirect control, exactly 50%, minority stakes through uncontrolled entities, common parents); whether an assignment to an acquirer linked to a Competitor needs consent |
+| `precedence` | Payment terms under the order-of-precedence clause, ignoring the invalid amendment |
+
+```bash
+python3 bench.py show-doc 7
+```
+
+#### Hard level: deal bundles
+
+`--legal-level hard` runs the earlier, shorter bundles:
+
+each one deal between a provider and a customer, sent with 16 questions:
 
 - a non-binding **term sheet** (a decoy: its numbers are superseded);
 - the **MSA**, with an order-of-precedence clause that varies per deal (DPA first; Order Form only where it expressly says it overrides; or MSA first);
@@ -223,15 +267,13 @@ Each bundle is one deal between a provider and a customer, sent with 16 question
 | `unexecuted_trap` | A term that only the unexecuted Amendment 2 changes; the original value is still in force |
 | `not_stated` | A clause that Amendment 1 deleted; the answer is `NOT_STATED` |
 
-To inspect what the model sees:
-
 ```bash
-python3 bench.py show-doc 7
+python3 bench.py show-doc 7 --level hard
 ```
 
 #### Standard level: single contracts
 
-`--legal-level standard` runs the original set: one SaaS MSA or employment agreement per document, sent with about 20 questions. `--legal-level mixed` alternates bundles and single contracts. The categories are:
+`--legal-level standard` runs the original set: one SaaS MSA or employment agreement per document, sent with about 20 questions. `--legal-level mixed` rotates deal rooms, bundles and single contracts. The categories are:
 
 | Category | What it tests |
 |---|---|
@@ -260,4 +302,4 @@ For a multi-stage task, also define `STAGES` (a list of `{"prompt": ...}` for st
 
 ## Runtime
 
-How long a run takes depends mostly on how much the model thinks. As a rough guide, the full suite generates around 150–300K tokens with a reasoning model: about 30–60 minutes at 100 tok/s. The long-horizon coding task alone is about a quarter of that, because every stage re-sends the growing conversation and gets a full module back. `--quick` skips it and is about a fifth of a full run. Use `--parallel 4` with Splash to cut the time on accuracy suites when you don't need clean per-request speed numbers.
+How long a run takes depends mostly on how much the model thinks. The expert medical cases and legal deal rooms make reasoning models think for much longer, often several thousand tokens per item. As an unmeasured rough guide, the full suite generates around 250–450K tokens with a reasoning model: about 45–75 minutes at 100 tok/s. The long-horizon coding task alone is about a quarter of that, because every stage re-sends the growing conversation and gets a full module back. `--quick` skips it and is about a fifth of a full run. Use `--parallel 4` with Splash to cut the time on accuracy suites when you don't need clean per-request speed numbers.

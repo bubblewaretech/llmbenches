@@ -79,7 +79,10 @@ def headline(res: dict) -> list[tuple[str, str]]:
             rows.append(("Medical overall (mean of bank and cases)", _fmt(me.get("overall_pct"), "%")))
     if le:
         rows.append(("Legal review field accuracy", _fmt(le.get("accuracy_pct"), "%")))
-        order = ["precedence", "calculation", "deadline", "scenario", "amended", "unexecuted_trap", "draft_trap",
+        if le.get("documents"):
+            rows.append(("Legal documents fully correct", f"{le.get('fully_correct_documents', 0)}/{le['documents']}"))
+        order = ["calculation", "liability", "sla", "amendments", "notices", "term", "corporate",
+                 "precedence", "deadline", "scenario", "amended", "unexecuted_trap", "draft_trap",
                  "not_stated", "risk_terms", "reasoning", "drafting_errors", "extraction"]
         cats = le.get("by_category") or {}
         for cat in sorted(cats, key=lambda c: order.index(c) if c in order else 99):

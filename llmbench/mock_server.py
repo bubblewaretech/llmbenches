@@ -2,6 +2,7 @@
 
 mode="oracle"  -> answers every benchmark item correctly (pipeline must score 100%)
 mode="garbage" -> answers nonsense (pipeline must score ~0 and not crash)
+mode="near_miss" -> well-formatted answers that are slightly wrong (scoring must not be lenient)
 
 Emulates: reasoning_content deltas, usage (stream_options.include_usage), llama-server style
 `timings`, max_tokens truncation, prefix caching keyed by cache_salt, and a context limit.
@@ -34,6 +35,12 @@ class _State:
 def _answer(messages) -> str:
     if _State.mode == "garbage":
         return "I am not sure. Possibly something else entirely."
+    if _State.mode == "near_miss":   # well-formatted, plausible, wrong: scoring must give ~0
+        for fn in (medical.oracle, legal.oracle):
+            out = fn(messages, wrong=True)
+            if out is not None:
+                return out
+        return "OK"
     for fn in (speed.oracle, coding.oracle, medical.oracle, legal.oracle):
         out = fn(messages)
         if out is not None:

@@ -1,4 +1,4 @@
-"""Command-line entry point: run | compare | selftest | list | show-doc."""
+"""Command-line entry point: run | compare | selftest | list | show-doc | show-case."""
 from __future__ import annotations
 
 import argparse
@@ -50,15 +50,16 @@ class Config:
     # medical
     medical_file: str | None = None
     shuffle_options: bool = True
-    medical_max_tokens: int = 8192
+    medical_max_tokens: int = 16384
     medical_cases: int | None = None   # generated cases (default 10, quick 5)
     medical_seed: int = 1
+    medical_level: str = "expert"
     # legal
-    legal_level: str = "hard"
+    legal_level: str = "expert"
     legal_docs: int | None = None
     legal_seed: int = 1
     legal_size: str = "standard"
-    legal_max_tokens: int = 8192
+    legal_max_tokens: int = 16384
 
 
 class RunCtx:
@@ -160,7 +161,7 @@ def cmd_run(a) -> int:
         quick=a.quick, limit=a.limit, parallel=a.parallel, out=a.out, tag=a.tag,
         fix_attempts=a.fix_attempts, coding_tasks=[t for t in (a.coding_tasks or "").split(",") if t],
         medical_file=a.medical_file, shuffle_options=not a.no_shuffle, medical_cases=a.medical_cases,
-        medical_seed=a.medical_seed, legal_level=a.legal_level,
+        medical_seed=a.medical_seed, medical_level=a.medical_level, legal_level=a.legal_level,
         legal_docs=a.legal_docs, legal_seed=a.legal_seed, legal_size=a.legal_size,
     )
     for s in cfg.suites:
@@ -223,15 +224,19 @@ def cmd_list(a) -> int:
     for q in qs:
         cats[q["category"]] = cats.get(q["category"], 0) + 1
     print(f"\nMedical question bank: {len(qs)}  " + ", ".join(f"{k}={v}" for k, v in sorted(cats.items())))
-    print(f"Medical generated cases (default {medical.DEFAULT_CASES}, rotating families): " + ", ".join(medical_cases.FAMILIES))
+    print(f"Medical generated cases, expert level (default {medical.DEFAULT_CASES}, rotating families): "
+          + ", ".join(medical_cases.families("expert")))
+    print("  (standard level: " + ", ".join(medical_cases.families("standard")) + ")")
     for i in range(5):
         c = medical_cases.generate(i)
         print(f"  {c['case_id']:<16} {len(c['questions'])} questions")
-    print("\nLegal documents, hard level (default seeds 1-6):")
+    print("\nLegal documents, expert level (default seeds 1-6):")
     for sd in range(1, 7):
-        d = legal.generate("hard", sd)
-        print(f"  {d['doc_id']:<10} {len(d['text'].split()):>5} words, {len(d['questions'])} questions, "
-              f"precedence={d['meta']['precedence']}, amendment 1 changes={d['meta']['amendment']['changes']}")
+        d = legal.generate("expert", sd)
+        m = d["meta"]
+        print(f"  {d['doc_id']:<13} {len(d['text'].split()):>5} words, {len(d['questions'])} questions, "
+              f"breach notice by {m['breach_method']}, amendment 4 {'paid' if m['a4_paid'] else 'unpaid'}, "
+              f"acquirer {m['acquirer']}")
     return 0
 
 
@@ -249,7 +254,7 @@ def cmd_show_doc(a) -> int:
 def cmd_show_case(a) -> int:
     from .suites import medical_cases
 
-    c = medical_cases.generate(a.index, a.seed)
+    c = medical_cases.generate(a.index, a.seed, a.level)
     print(medical_cases.build_prompt(c) if a.prompt else c["text"])
     print("\n" + "=" * 30 + " ANSWER KEY " + "=" * 30)
     for k, v in c["answers"].items():
@@ -260,7 +265,7 @@ def cmd_show_case(a) -> int:
 
 def cmd_selftest(a) -> int:
     from . import mock_server
-    from .suites import coding, legal, legal_bundle, legal_docs, medical, medical_cases
+    from .suites import coding, legal, legal_bundle, legal_docs, legal_expert, medical, medical_cases, medical_expert
 
     ok = True
 
@@ -291,16 +296,16 @@ def cmd_selftest(a) -> int:
     for path in (medical.DATA.parent / "questions_v1.json",):
         check(len(medical.load_questions(str(path))) > 0, f"{path.name} loads")
     bad = []
-    for fam, gen in medical_cases.GENERATORS.items():
+    for fam, gen in {**medical_cases.GENERATORS, **medical_expert.EXPERT_GENERATORS}.items():
         for sd in range(1, 151):
             c = gen(sd)
             if set(k for k, _, _ in c["questions"]) != set(c["answers"]) or any(v is None for v in c["answers"].values()):
                 bad.append(c["case_id"])
             if medical_cases.score_case(c, c["answers"]) and mean_score(medical_cases.score_case(c, c["answers"])) != 1.0:
                 bad.append(c["case_id"] + " (key does not score itself)")
-    check(not bad, f"generated cases: 5 families x 150 seeds consistent {bad[:5] or ''}")
+    check(not bad, f"generated cases: 10 families x 150 seeds consistent {bad[:5] or ''}")
 
-    print("3. Legal generators (standard docs and hard bundles, seeds 1-40)")
+    print("3. Legal generators (standard docs, hard bundles, expert deal rooms; seeds 1-40)")
     bad = 0
     for sd in range(1, 41):
         for size in ("standard", "long"):
@@ -315,19 +320,20 @@ def cmd_selftest(a) -> int:
                     print(f"     error section {sec} not found in {d['doc_id']}")
             if len(d["meta"]["errors"]) and not d["answers"]["drafting_error_sections"]:
                 bad += 1
-            b = legal_bundle.generate_bundle(sd, size)
-            if set(k for k, _, _ in b["questions"]) != set(b["answers"]):
-                bad += 1
-                print(f"     key mismatch in {b['doc_id']}")
-            if mean_score([{"score": legal.score_field(k, t, b["answers"][k], b["answers"][k])} for k, t, _ in b["questions"]]) != 1.0:
-                bad += 1
-                print(f"     key does not score itself in {b['doc_id']}")
+            for b in (legal_bundle.generate_bundle(sd, size), legal_expert.generate_dealroom(sd, size)):
+                if set(k for k, _, _ in b["questions"]) != set(b["answers"]):
+                    bad += 1
+                    print(f"     key mismatch in {b['doc_id']}")
+                if mean_score([{"score": legal.score_field(k, t, b["answers"][k], b["answers"][k])} for k, t, _ in b["questions"]]) != 1.0:
+                    bad += 1
+                    print(f"     key does not score itself in {b['doc_id']}")
     check(bad == 0, "answer keys match questions; planted error sections exist; keys score themselves")
 
     print("4. End-to-end against mock server (oracle mode: must score 100%)")
     srv, url = mock_server.start("oracle")
     cfg = Config(base_url=url, contexts=[512, 2048], decode_tokens=128, decode_repeats=1, prefill_repeats=1,
-                 concurrency=[1, 2], concurrency_tokens=64, legal_docs=6, legal_level="mixed", medical_cases=5, out="")
+                 concurrency=[1, 2], concurrency_tokens=64, legal_docs=6, legal_level="mixed", medical_cases=10,
+                 medical_level="mixed", out="")
     res = run_bench(cfg, RunCtx(None, verbose=a.verbose))
     srv.shutdown()
     co, me, le = res["coding"]["summary"], res["medical"]["summary"], res["legal"]["summary"]
@@ -339,7 +345,7 @@ def cmd_selftest(a) -> int:
           f"long-horizon task: {lh.get('stages_solved')}/{lh.get('stages_total')} stages, {lh.get('regression_events')} regressions")
     check(me["accuracy_pct"] == 100.0, f"medical bank accuracy = {me['accuracy_pct']}%")
     check((me.get("cases") or {}).get("accuracy_pct") == 100.0, f"medical cases accuracy = {(me.get('cases') or {}).get('accuracy_pct')}%")
-    check(le["accuracy_pct"] == 100.0 and set(le["by_family"]) == {"bundle", "msa", "employment"},
+    check(le["accuracy_pct"] == 100.0 and set(le["by_family"]) == {"dealroom", "bundle", "msa", "employment"},
           f"legal accuracy = {le['accuracy_pct']}% over {sorted(le['by_family'])}")
 
     print("5. End-to-end against mock server (garbage mode: must score ~0, no crash)")
@@ -356,7 +362,19 @@ def cmd_selftest(a) -> int:
     md = report.summary_markdown(res)
     check("## Headline" in md and "Long-horizon" in md, "markdown report renders")
 
-    print("6. API keys and model discovery (oMLX-style mock server)")
+    print("6. Near-miss answers (well-formatted, plausible, wrong): scoring must give 0")
+    srv, url = mock_server.start("near_miss")
+    for med_level, legal_level in (("expert", "expert"), ("standard", "mixed")):
+        cfg = Config(base_url=url, suites=["medical", "legal"], out="", medical_cases=5, medical_level=med_level,
+                     legal_docs=3, legal_level=legal_level)
+        res = run_bench(cfg, RunCtx(None, verbose=a.verbose))
+        me, le = res["medical"]["summary"], res["legal"]["summary"]
+        check(me["correct"] == 0 and me["cases"]["fields_correct"] == 0 and le["accuracy_pct"] == 0,
+              f"{med_level} medical / {legal_level} legal: bank {me['correct']}, case fields {me['cases']['fields_correct']}, "
+              f"legal {le['accuracy_pct']}%")
+    srv.shutdown()
+
+    print("7. API keys and model discovery (oMLX-style mock server)")
     _selftest_auth(check, mock_server)
     print("\nSELFTEST " + ("PASSED" if ok else "FAILED"))
     return 0 if ok else 1
@@ -458,8 +476,12 @@ def main(argv=None) -> int:
     r.add_argument("--no-shuffle", action="store_true", help="medical: keep original option order")
     r.add_argument("--medical-cases", type=int, help="medical: number of generated multi-step cases (default 10, quick 5, 0 = none)")
     r.add_argument("--medical-seed", type=int, default=1, help="medical: first case seed; change it for fresh, never-seen cases")
-    r.add_argument("--legal-level", choices=["hard", "standard", "mixed"], default="hard",
-                   help="legal: hard = deal bundles with scenario questions (default); standard = single contracts (v1)")
+    r.add_argument("--medical-level", choices=["expert", "standard", "mixed"], default="expert",
+                   help="medical: expert = multi-rule protocol simulations (default); standard = the earlier case "
+                        "families; mixed = alternate")
+    r.add_argument("--legal-level", choices=["expert", "hard", "standard", "mixed"], default="expert",
+                   help="legal: expert = deal rooms with records and 21 questions (default); hard = deal bundles; "
+                        "standard = single contracts (v1); mixed = rotate all three")
     r.add_argument("--legal-docs", type=int, help="legal: number of generated documents (default 6)")
     r.add_argument("--legal-seed", type=int, default=1, help="legal: first seed; change it for fresh, never-seen documents")
     r.add_argument("--legal-size", choices=["standard", "long"], default="standard", help="legal: long adds exhibits (~+2.5K tokens)")
@@ -480,7 +502,7 @@ def main(argv=None) -> int:
 
     d = sub.add_parser("show-doc", help="print a generated legal document and its answer key")
     d.add_argument("seed", type=int)
-    d.add_argument("--level", choices=["hard", "standard"], default="hard")
+    d.add_argument("--level", choices=["expert", "hard", "standard"], default="expert")
     d.add_argument("--size", choices=["standard", "long"], default="standard")
     d.add_argument("--prompt", action="store_true", help="print the full prompt sent to the model")
     d.set_defaults(fn=cmd_show_doc)
@@ -488,6 +510,7 @@ def main(argv=None) -> int:
     sc = sub.add_parser("show-case", help="print a generated medical case and its answer key")
     sc.add_argument("index", type=int, help="case number in a run (0-based; families rotate)")
     sc.add_argument("--seed", type=int, default=1, help="the run's --medical-seed")
+    sc.add_argument("--level", choices=["expert", "standard", "mixed"], default="expert", help="the run's --medical-level")
     sc.add_argument("--prompt", action="store_true", help="print the full prompt sent to the model")
     sc.set_defaults(fn=cmd_show_case)
 
