@@ -55,6 +55,11 @@ _ASM_LANGS = {"asm", "s", "riscv", "risc-v", "riscv32", "rv32", "gas", "assembly
               "mips", "text", "plaintext", ""}
 
 
+def asm_label_count(body: str, symbols) -> int:
+    """How many of the required labels `body` defines."""
+    return sum(1 for s in symbols if re.search(rf"(^|[\s;:]){re.escape(s)}\s*:", body, re.M))
+
+
 def extract_asm(text: str, symbols) -> str:
     """Pick the assembly code block that defines the required labels; fall back sensibly.
 
@@ -68,9 +73,9 @@ def extract_asm(text: str, symbols) -> str:
         return m.group(1) if m else text
 
     def count(body):
-        return sum(1 for s in symbols if re.search(rf"(^|[\s;:]){re.escape(s)}\s*:", body, re.M))
+        return asm_label_count(body, symbols)
 
-    asm = [b for lang, b in blocks if lang in _ASM_LANGS] or [b for _, b in blocks]
+    asm =[b for lang, b in blocks if lang in _ASM_LANGS] or [b for _, b in blocks]
     for b in reversed(asm):
         if count(b) == len(symbols):
             return b
@@ -78,6 +83,31 @@ def extract_asm(text: str, symbols) -> str:
     if len(asm) > 1 and count(joined) == len(symbols):
         return joined
     return max(asm, key=lambda b: (count(b), len(b)))
+
+
+def repetition_ratio(text: str, window: int = 16000) -> float:
+    """zlib compression ratio of the last `window` chars. Normal prose and code sit around 2-5;
+    a model stuck repeating itself (verbatim or lightly paraphrased) is far above 8."""
+    tail = (text or "")[-window:].encode("utf-8")
+    if len(tail) < 4000:
+        return 1.0
+    return len(tail) / len(zlib.compress(tail, 9))
+
+
+def looks_looping(text: str) -> bool:
+    return repetition_ratio(text) >= 8.0
+
+
+def fenced_blocks(text: str) -> list[tuple[str, bool]]:
+    """Every fenced code block in free text (e.g. reasoning) as (body, cut_off), in order.
+    A final opening fence that is never closed (the text was truncated) counts as a cut-off block."""
+    text = text or ""
+    out = [(body, False) for _, body in _FENCE_RE.findall(text)]
+    if text.count("```") % 2 == 1:
+        m = list(re.finditer(r"```[^\n]*\n", text))
+        if m:
+            out.append((text[m[-1].end():], True))
+    return out
 
 
 # ------------------------------------------------------------------ answers

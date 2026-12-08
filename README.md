@@ -102,6 +102,7 @@ python3 bench.py compare results/*
 ```text
 python3 bench.py run [options]        run suites, write results/<time>_<model>[_tag]/
 python3 bench.py compare DIR [DIR..]  markdown table comparing runs
+python3 bench.py diagnose DIR         where coding tokens went: reasoning vs answer, loops, drafts (--task, --tail N)
 python3 bench.py selftest [-v]        validate test suites + scoring against a mock server
 python3 bench.py list                 list coding tasks, medical bank/cases, legal docs
 python3 bench.py show-doc SEED        print a generated legal deal room + its answer key (--level hard|standard, --prompt)
@@ -122,7 +123,7 @@ Useful `run` options:
 | `--contexts` | `1k,4k,16k` | Prefill test sizes; add `32k` to test long context |
 | `--concurrency` | `1,2,4` | Parallel streams for the batching test (Splash defaults to 4 lanes) |
 | `--fix-attempts` | `1` | Coding retries with failing-test feedback (`0` = pass@1 only) |
-| `--max-tokens` | 32768 coding / 16384 others | Raise this if responses are cut off (`truncated_responses` > 0) for a heavy-reasoning model. Whole asm programs plus reasoning are long. Lower it if your server rejects requests above its context size |
+| `--max-tokens` | 32768 coding / 16384 others | Per-reply cap, reasoning included. The coding prompt tells the model its budget. If coding replies still end with "no answer", see [When a model runs out of tokens](#when-a-model-runs-out-of-tokens) before raising it. Lower it if your server rejects requests above its context size |
 | `--parallel` | `1` | Concurrent requests in the accuracy suites. Faster overall, but per-request tok/s is no longer clean |
 | `--coding-level` | `expert` | `expert` = 7 asm tasks + the asm VM + linker + order book, `standard` = the original 12 Python tasks + order book, `mixed` = all of them |
 | `--coding-tasks` | by level | e.g. `asm_vm,order_book` to run only the long-horizon tasks (overrides `--coding-level`) |
@@ -203,6 +204,29 @@ After every stage the bench runs the tests for that stage **and for all earlier 
 ```bash
 python3 bench.py run --suites coding --coding-tasks asm_vm,order_book
 ```
+
+#### When a model runs out of tokens
+
+Each coding reply has a cap of `--max-tokens` (32768 by default), and reasoning counts toward it. The prompt states the cap and how many fix attempts follow. Heavy-reasoning local models still sometimes spend the whole budget thinking. They draft the complete program in their reasoning, re-check it, and get cut off before writing an answer. The reference solutions are only 1–3.5K tokens, so this is over-deliberation, not a budget that is too small. The bench handles it in four ways:
+
+- The log says `no program: hit the token limit while still reasoning` instead of running the tests on an empty reply, and appends `(reasoning was repeating itself)` when the reasoning was going round in circles.
+- The fix attempt is not the generic "no code found" message. It hands the model back the latest program draft from its own reasoning (or, if it had none, the end of its reasoning) and asks for the finished program with only brief reasoning. This uses the normal fix attempt, so it costs no extra requests and counts as "solved with fixes", not pass@1.
+- A reply cut off partway through the code block gets the same kind of message: "the end is missing, keep the reasoning brief".
+- The report counts replies with no answer and replies with repetitive reasoning.
+
+To see what a model was doing, run:
+
+```bash
+python3 bench.py diagnose results/<run> --task bignum --tail 1500
+```
+
+It prints, per request, the tokens used, the reasoning and answer lengths, a repetition score (normal text is about 2–5x; 8x or more means a loop), and whether the reasoning held a program draft. What to do with the result:
+
+- **Repetitive (8x or more):** the model is looping. More tokens won't help. Try `--reasoning-effort low` (or `none`/`off`), or `--temperature server`, since greedy decoding (temperature 0) makes loops more likely for some models.
+- **Not repetitive, with a draft:** the model was making progress but is slow. The recovery turn usually rescues this. `--max-tokens 65536` gives it more room, but doubles the worst-case time per attempt (about 16 minutes at 65 tok/s).
+- **Not repetitive, no draft:** still planning when the budget ran out. Try a lower reasoning effort first.
+
+Each setting is a different configuration, so give each run its own `--tag` and compare them.
 
 Generated code runs under `python3 -I` in a temp directory, with a scrubbed environment (no API keys or HOME), a CPU-time limit and per-test timeouts. That is **isolation, not a security sandbox**. The code comes from your own local model, but if that worries you, run the bench in a VM or container.
 

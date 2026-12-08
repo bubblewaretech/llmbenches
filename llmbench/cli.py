@@ -211,6 +211,44 @@ def cmd_compare(a) -> int:
     return 0
 
 
+def cmd_diagnose(a) -> int:
+    """Per coding request: where the tokens went (reasoning vs answer), whether a reply ran out of budget,
+    whether its reasoning was looping, and whether it held a program draft."""
+    from .suites import coding
+    from .util import fenced_blocks, repetition_ratio
+
+    path = Path(a.run)
+    path = path / "transcripts.jsonl" if path.is_dir() else path
+    if not path.exists():
+        print(f"no transcripts at {path}")
+        return 1
+    tasks = {t.TASK["id"]: t for t in coding.load_tasks()}
+    print(f"{'request':26s} {'tokens':>7s} finish  {'reasoning':>10s} {'answer':>8s} {'repeat':>7s}  draft in reasoning")
+    for line in path.read_text(encoding="utf-8").splitlines():
+        rec = json.loads(line)
+        if rec.get("suite") != "coding" or (a.task and not rec["id"].startswith(a.task + "#")):
+            continue
+        tid = rec["id"].split("#")[0]
+        stage = int(rec["id"].split("#stage")[1].split(".")[0]) if "#stage" in rec["id"] else None
+        reasoning, content, m = rec.get("reasoning") or "", rec.get("content") or "", rec.get("metrics") or {}
+        draft = "-"
+        if tid in tasks:
+            d = coding.reasoning_draft(tasks[tid], reasoning, stage)
+            if d:
+                draft = f"yes, {len(d[0]):,} chars" + (" (cut off)" if d[1] else "")
+            elif fenced_blocks(reasoning):
+                draft = f"{len(fenced_blocks(reasoning))} snippet(s)"
+        rep = repetition_ratio(reasoning or content)
+        print(f"{rec['id']:26s} {m.get('completion_tokens') or 0:>7} {str(m.get('finish_reason')):6s}  "
+              f"{len(reasoning):>9,}c {len(content):>7,}c {rep:>6.1f}x{'!' if rep >= coding.LOOP_RATIO else ' '} {draft}")
+        if a.tail and (reasoning or content):
+            tail = (reasoning or content)[-a.tail:]
+            print("      | " + tail.replace("\n", "\n      | ") + "\n")
+    print(f"\nrepeat = how compressible the last 16K chars of reasoning are (normal text ~2-5x; "
+          f">={coding.LOOP_RATIO:.0f}x, marked !, means it was going round in circles).")
+    return 0
+
+
 def cmd_list(a) -> int:
     from .suites import coding, legal, medical, medical_cases
 
@@ -390,6 +428,38 @@ def cmd_selftest(a) -> int:
 
     print("7. API keys and model discovery (oMLX-style mock server)")
     _selftest_auth(check, mock_server)
+
+    print("8. Replies that spend the whole token budget reasoning (overthink mock)")
+    srv, url = mock_server.start("overthink")
+    cfg = Config(base_url=url, suites=["coding"], fix_attempts=1, out="", coding_max_tokens=4096,
+                 coding_tasks=["parse_duration", "bignum", "asm_vm"])
+    res = run_bench(cfg, RunCtx(None, verbose=a.verbose))
+    srv.shutdown()
+    co = res["coding"]["summary"]
+    items = {it["id"]: it for it in res["coding"]["items"]}
+    first = {k: it["attempts"][0] for k, it in items.items() if it.get("kind") != "staged"}
+    check(all(f["no_answer"] and f["load_error"].startswith("no ") for f in first.values())
+          and co["no_answer_responses"] == 2,
+          "a reply cut off mid-reasoning is reported as 'no answer', not tested as an empty program")
+    check(first["parse_duration"]["reasoning_loop"] and not first["bignum"]["reasoning_loop"],
+          f"repetitive reasoning flagged (x{first['parse_duration']['repetition']}), a normal draft is not "
+          f"(x{first['bignum']['repetition']})")
+    msgs = mock_server._State.budget_msgs
+    check(any("latest draft in your reasoning (cut off)" in m and "bn_mul:" in m for m in msgs)
+          and any("going round in circles" in m and "draft" not in m for m in msgs),
+          f"follow-up hands back the cut-off asm draft, or flags the loop ({len(msgs)} follow-ups)")
+    check(all(it["solved_at_attempt"] == 2 for it in items.values() if it.get("kind") != "staged"),
+          "single-shot tasks recovered on the follow-up")
+    lh = items["asm_vm"]
+    check(lh["stages_solved"] == lh["stages_total"] and lh["no_answer_responses"] == lh["stages_total"]
+          and mock_server._State.max_full_budget_msgs == 1,
+          f"staged asm_vm: {lh['stages_solved']}/{lh['stages_total']} stages recovered; old follow-ups collapsed "
+          f"(max {mock_server._State.max_full_budget_msgs} in context)")
+    t = next(t for t in coding.load_tasks() if t.TASK["id"] == "bignum")
+    check("Output budget: 4,096 tokens" in coding.build_prompt(t, cfg) and "1 more try" in coding.build_prompt(t, cfg),
+          "prompt states the token budget and the fix attempts")
+    check("no answer (token budget spent reasoning)" in report.summary_markdown(res),
+          "report shows replies with no answer")
     print("\nSELFTEST " + ("PASSED" if ok else "FAILED"))
     return 0 if ok else 1
 
@@ -509,6 +579,12 @@ def main(argv=None) -> int:
     c = sub.add_parser("compare", help="side-by-side table of several runs")
     c.add_argument("runs", nargs="+", help="result directories or results.json files")
     c.set_defaults(fn=cmd_compare)
+
+    dg = sub.add_parser("diagnose", help="where a run's coding tokens went: reasoning vs answer, loops, drafts")
+    dg.add_argument("run", help="result directory or transcripts.jsonl")
+    dg.add_argument("--task", help="only this coding task id")
+    dg.add_argument("--tail", type=int, default=0, metavar="N", help="also print the last N chars of each reasoning")
+    dg.set_defaults(fn=cmd_diagnose)
 
     s = sub.add_parser("selftest", help="validate the benchmark itself against a mock server")
     s.add_argument("-v", "--verbose", action="store_true")

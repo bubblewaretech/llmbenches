@@ -3,6 +3,9 @@
 mode="oracle"  -> answers every benchmark item correctly (pipeline must score 100%)
 mode="garbage" -> answers nonsense (pipeline must score ~0 and not crash)
 mode="near_miss" -> well-formatted answers that are slightly wrong (scoring must not be lenient)
+mode="overthink" -> coding prompts get a reply that spends the whole max_tokens budget reasoning (a cut-off
+                    asm draft for assembly tasks, a repeating loop for Python ones) and no answer; the
+                    out-of-budget follow-up then gets the reference solution
 
 Emulates: reasoning_content deltas, usage (stream_options.include_usage), llama-server style
 `timings`, max_tokens truncation, prefix caching keyed by cache_salt, and a context limit.
@@ -30,6 +33,31 @@ class _State:
     prefill_delay_per_tok = 0.00002
     api_key: str | None = None
     models: list | None = None
+    budget_msgs: list = []        # overthink mode: out-of-budget follow-ups received
+    max_full_budget_msgs = 0      # most un-collapsed out-of-budget follow-ups seen in one request
+
+
+def _overthink(messages, budget: int) -> list | None:
+    """Reasoning pieces that use up the whole budget, or None if this request should be answered normally."""
+    last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+    full = [m["content"] for m in messages if m["role"] == "user" and m["content"].startswith(coding.BUDGET_PREFIX)
+            and m["content"] != coding._OLD_BUDGET]
+    with _State.lock:
+        _State.max_full_budget_msgs = max(_State.max_full_budget_msgs, len(full))
+    if last_user.startswith(coding.BUDGET_PREFIX):
+        with _State.lock:
+            _State.budget_msgs.append(last_user)
+        return None
+    first_user = next((m["content"] for m in messages if m["role"] == "user"), "")
+    task = next((t for t in coding.load_tasks() if t.PROMPT.strip() in first_user), None)
+    if task is None:
+        return None
+    if coding.is_asm(task):   # plausible planning, then a full draft that the budget cuts off mid-way
+        text = "Plan: restate the spec.\n" + task.PROMPT.strip() + "\n\nDraft:\n```asm\n" + task.REFERENCE.strip()
+    else:                     # stuck re-checking the same thing
+        text = "Wait, let me re-check the order of the units once more before writing anything. " * 400
+    n = len(text)   # exactly `budget` pieces, so the answer gets no room at all
+    return [text[i * n // budget:(i + 1) * n // budget] for i in range(budget)]
 
 
 def _answer(messages) -> str:
@@ -103,6 +131,8 @@ class Handler(BaseHTTPRequestHandler):
         reasoning = ["Let me ", "think ", "about ", "this."]
         toks = [answer[i:i + 4] for i in range(0, len(answer), 4)]
         budget = max(1, int(body.get("max_tokens", 1 << 30)))
+        if _State.mode == "overthink":
+            reasoning = _overthink(msgs, budget) or reasoning
         finish = "stop"
         if len(reasoning) + len(toks) > budget:
             toks = toks[: max(0, budget - len(reasoning))]
@@ -124,7 +154,8 @@ class Handler(BaseHTTPRequestHandler):
         base = {"id": "mock", "object": "chat.completion.chunk", "model": "mock-model"}
         for r in reasoning:
             send({**base, "choices": [{"index": 0, "delta": {"reasoning_content": r}, "finish_reason": None}]})
-            time.sleep(_State.token_delay)
+            if len(reasoning) < 64:
+                time.sleep(_State.token_delay)
         for t in toks:
             send({**base, "choices": [{"index": 0, "delta": {"content": t}, "finish_reason": None}]})
             time.sleep(_State.token_delay)
@@ -148,6 +179,8 @@ class Handler(BaseHTTPRequestHandler):
 def start(mode: str = "oracle", port: int = 0, api_key: str | None = None, models: list | None = None):
     _State.mode = mode
     _State.seen = set()
+    _State.budget_msgs = []
+    _State.max_full_budget_msgs = 0
     _State.api_key = api_key
     _State.models = models
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)

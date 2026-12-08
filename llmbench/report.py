@@ -65,6 +65,10 @@ def headline(res: dict) -> list[tuple[str, str]]:
                              f"{_fmt(d['tests_first_try_pct'], '%')} / {_fmt(d['tests_final_pct'], '%')}"))
         if co.get("truncated_responses"):
             rows.append(("Coding responses cut off at max tokens", str(co["truncated_responses"])))
+        if co.get("no_answer_responses"):
+            rows.append(("Coding replies with no answer (token budget spent reasoning)",
+                         f"{co['no_answer_responses']}"
+                         + (f", {co['repetitive_reasoning']} with repetitive reasoning" if co.get("repetitive_reasoning") else "")))
         rows.append(("Coding decode speed (tok/s, median)", _fmt(co.get("median_decode_tps"))))
         rows.append(("Coding median time-to-solution (s)", _fmt(co.get("median_time_to_solution_s"))))
     for lh in (co or {}).get("long_horizon") or []:
@@ -76,6 +80,8 @@ def headline(res: dict) -> list[tuple[str, str]]:
                      f"({_fmt(100.0 * lh['final_tests_passed'] / lh['final_tests_total'], '%')})"))
         rows.append((f"{name}: regressions (earlier tests broken later)",
                      f"{lh['regression_events']} events, {len(lh['regressed_at_end'])} still broken at end"))
+        if lh.get("no_answer_responses"):
+            rows.append((f"{name}: replies with no answer (token budget spent reasoning)", str(lh["no_answer_responses"])))
     if me:
         if me.get("questions"):
             rows.append(("Medical bank accuracy", f"{me.get('correct')}/{me.get('questions')} ({_fmt(me.get('accuracy_pct'), '%')})"))
