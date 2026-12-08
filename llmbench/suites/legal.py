@@ -1,10 +1,13 @@
-"""Legal document review: structured extraction + issue spotting over generated contracts.
+"""Legal document review over generated documents, scored against exact answer keys.
 
-Each document is sent once with ~20 questions; the model must return a JSON object. Scoring is
-deterministic against the generator's answer key, with per-category breakdowns:
-  extraction, amended (executed amendment overrides), draft_trap (unsigned draft must be ignored),
-  not_stated (clause absent - must not hallucinate), risk_terms, precedence (exhibit vs body),
-  reasoning (deadline arithmetic), drafting_errors (F1 over section numbers).
+Two levels (--legal-level):
+  hard      (default) deal bundles from legal_bundle.py: term sheet + MSA + Order Form + DPA + an executed
+            and an unexecuted amendment, with ~16 scenario questions (precedence, fee escalation and
+            liability-cap arithmetic, notice deadlines over business days, amendment tracking).
+  standard  single contracts from legal_docs.py (SaaS MSA / employment agreement, ~20 questions):
+            extraction, amendments, drafts, missing clauses, precedence, deadline, drafting errors.
+  mixed     half of each.
+Each document is sent once; the model must return a JSON object. Per-category breakdowns are reported.
 """
 from __future__ import annotations
 
@@ -16,7 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from ..util import extract_json, mean, median, pct, rnd
-from . import legal_docs
+from . import legal_bundle, legal_docs
 
 SYSTEM = ("You are a meticulous senior contracts attorney performing document review. You read every clause, "
           "including exhibits and amendments, and you never assume terms that are not in the document.")
@@ -42,11 +45,25 @@ def type_hint(t: str) -> str:
         "number|NOT_STATED": 'number, or "NOT_STATED"',
         "string|NOT_STATED": 'string, or "NOT_STATED"',
         "number|UNCAPPED": 'number, or "UNCAPPED"',
+        "number|NOT_PERMITTED": 'number, or "NOT_PERMITTED"',
     }[t]
 
 
 def build_prompt(doc: dict) -> str:
     qs = "\n".join(f'- "{k}" ({type_hint(t)}): {desc}' for k, t, desc in doc["questions"])
+    if doc["family"] == "bundle":
+        return (
+            "Review the deal documents below and answer the questions that follow them.\n\n"
+            "<document>\n" + doc["text"] + "\n</document>\n\n"
+            "Rules:\n"
+            "- Base every answer only on the documents. Apply them as a careful attorney would, including their "
+            "provisions on precedence, amendments, notices and limitation of liability.\n"
+            '- Use "NOT_STATED", "UNCAPPED" or "NOT_PERMITTED" only where a question allows it and the documents call for it.\n'
+            "- Dates must be YYYY-MM-DD. Numbers must be plain JSON numbers (no units, commas, currency or % signs); "
+            "give money to the cent.\n\n"
+            "Questions (JSON key, expected type, question):\n" + qs + "\n\n"
+            "Return a single JSON object containing exactly these keys. Output only the JSON (a ```json code block is fine)."
+        )
     return (
         "Review the document below and answer the questions that follow it.\n\n"
         "<document>\n" + doc["text"] + "\n</document>\n\n"
@@ -147,6 +164,8 @@ def score_field(key: str, typ: str, expected, got) -> float:
         return 1.0 if is_not_stated(got) else 0.0
     if expected == "UNCAPPED":
         return 1.0 if isinstance(got, str) and "uncap" in got.lower() else 0.0
+    if expected == "NOT_PERMITTED":
+        return 1.0 if isinstance(got, str) and re.sub(r"[\s_-]+", "", got.lower()) == "notpermitted" else 0.0
     if is_not_stated(got):
         return 0.0
     if typ.startswith("enum:"):
@@ -157,7 +176,7 @@ def score_field(key: str, typ: str, expected, got) -> float:
         return 1.0 if to_date(got) == expected else 0.0
     if typ.startswith(("integer", "number")):
         n = to_number(got)
-        return 1.0 if n is not None and abs(n - float(expected)) < 1e-6 else 0.0
+        return 1.0 if n is not None and abs(n - float(expected)) < 0.005 + 1e-9 else 0.0
     if key == "governing_law_state":
         return 1.0 if norm_state(got) == norm_state(expected) else 0.0
     if key.endswith("_name") or key == "job_title":
@@ -177,14 +196,25 @@ def score_doc(doc: dict, obj: dict | None) -> list[dict]:
 
 
 # ----------------------------------------------------------------- run
-QUICK_SEEDS = (5, 4)  # one MSA + one employment doc that together cover every scoring category
+QUICK_SEEDS = (5, 4)          # standard: one MSA + one employment doc covering every scoring category
+QUICK_BUNDLE_SEEDS = (7, 9)   # hard: two bundles that together cover every bundle category
+
+
+def generate(level: str, seed: int, size: str = "standard") -> dict:
+    return legal_bundle.generate_bundle(seed, size) if level == "hard" else legal_docs.generate(seed, size)
 
 
 def build_docs(cfg) -> list[dict]:
-    if cfg.quick and not cfg.legal_docs and cfg.legal_seed == 1:
-        return [legal_docs.generate(s, cfg.legal_size) for s in QUICK_SEEDS]
+    level = getattr(cfg, "legal_level", "hard")
+    default_seeds = cfg.quick and not cfg.legal_docs and cfg.legal_seed == 1
+    if level == "mixed":
+        n = cfg.legal_docs or (2 if cfg.quick else 6)
+        # alternate bundle / single contract; consecutive standard seeds alternate MSA and employment
+        return [generate("hard" if i % 2 == 0 else "standard", cfg.legal_seed + i // 2, cfg.legal_size) for i in range(n)]
+    if default_seeds:
+        return [generate(level, s, cfg.legal_size) for s in (QUICK_BUNDLE_SEEDS if level == "hard" else QUICK_SEEDS)]
     n = cfg.legal_docs or 6
-    return [legal_docs.generate(cfg.legal_seed + i, cfg.legal_size) for i in range(n)]
+    return [generate(level, cfg.legal_seed + i, cfg.legal_size) for i in range(n)]
 
 
 def _run_doc(client, cfg, ctx, doc) -> dict:

@@ -5,19 +5,23 @@ A benchmark for local LLMs that measures **inference speed** together with **acc
 | Suite | What it measures | How it's scored |
 |---|---|---|
 | `speed` | Decode tok/s, cold prefill tok/s and TTFT at 1K/4K/16K prompts, cached-prefix TTFT, aggregate throughput with 1/2/4 parallel streams | Client-side timing of the token stream, plus server-reported `timings` when available (Splash, llama-server) |
-| `coding` | 12 original Python tasks (easy → hard) with 237 hidden tests, plus generation speed and time-to-solution | Code runs in an isolated subprocess against hidden tests. pass@1, then one fix attempt using test feedback |
-| `medical` | 54 original clinical questions: calculations, lab/ECG interpretation, emergency management, pharmacology, diagnosis, infectious disease, hallucination traps | Exact letter match on shuffled options, or a numeric answer within a tolerance |
-| `legal` | Review of generated contracts (SaaS MSAs and employment agreements, about 3.5–6K tokens each): extraction, amendments, risk terms, missing clauses, order of precedence, deadline arithmetic, spotting drafting errors | Structured JSON compared to an exact answer key. F1 for drafting errors |
+| `coding` | 12 original Python tasks (easy → hard, 237 hidden tests), plus one **long-horizon** task: an order-matching engine built over 5 follow-up change requests in one chat (56 tests). Also reports generation speed and time-to-solution | Code runs in an isolated subprocess against hidden tests. pass@1, then one fix attempt using test feedback. The long-horizon task re-runs every earlier stage's tests after each stage and counts **regressions** (drift) |
+| `medical` | A 37-item bank of hard question types (contraindication flips, select-all-that-apply, abstention, fabricated entities), plus **procedurally generated multi-step cases** (acid–base, renal dosing, sodium correction, burns resuscitation, heparin nomogram) | Bank: exact letter / letter-set match on shuffled options, or a number within tolerance. Cases: every field of a JSON answer is checked against a key computed from the case's own numbers |
+| `legal` | Review of generated **deal bundles** (term sheet, MSA, Order Form, DPA, two amendments; about 3.5K tokens): precedence across documents, executed vs unexecuted amendments, fee escalation and liability-cap arithmetic, business-day notice deadlines, scenario questions. The older single-contract set is still available with `--legal-level standard` | Structured JSON compared to an exact answer key, scored by category |
 
-No dependencies: it uses only the Python standard library (3.10+). It works with any **OpenAI-compatible** server, including Splash, llama-server, LM Studio, Ollama (`/v1`), vLLM and MLX servers.
+No dependencies: it uses only the Python standard library (3.10+). It works with any **OpenAI-compatible** server, including Splash, oMLX, llama-server, LM Studio, Ollama (`/v1`), vLLM and MLX servers.
 
 ## Why it resists benchmaxing
 
 - **Coding tasks are written as specifications, not well-known puzzles.** You won't find a LeetCode/HumanEval/MBPP clone here. Every task has deliberate traps that a memorized solution misses: exact integer or Decimal arithmetic where floats fail, C-style vs Python integer division, banker's rounding applied once per sale, pre-order vs BFS traversal, simultaneous vs chained replacements, `true != 1`, and validating before executing. A self-check confirms that naive solutions fail the trap tests.
-- **The medical questions were written for this bench** and aren't copied from MedQA or USMLE banks. Options are re-shuffled with a seed, so memorized letter keys don't help. Seventeen items are calculations that are graded numerically. Five items are *hallucination traps*: a nonexistent drug, syndrome or trial, or a false premise. The correct answer is to decline.
-- **Legal documents are generated procedurally from a seed.** Change `--legal-seed` and you get contracts no model has ever seen, each with its own exact answer key.
+- **The long-horizon coding task tests drift, not recall.** Each stage adds a feature that interacts with the earlier ones (market/IOC/FOK orders, modify with priority rules, stop-order cascades, iceberg orders, self-trade prevention). The model must return the whole updated module every time, and an earlier test that breaks later counts as a regression.
+- **Medical cases are generated from a seed.** Change `--medical-seed` and you get vignettes no model has seen. Every answer is computed from the numbers shown (after unit conversion, with lb, ft/in, µmol/L and SI-unit variants), and values are kept away from decision thresholds, so the key doesn't depend on which textbook convention a model learned. Each case needs 5–9 chained steps, and every field is scored separately.
+- **The medical bank targets what saturated benchmarks miss.** The bank was written for this bench and isn't copied from MedQA or USMLE banks. A familiar vignette has one detail that flips the usual answer. Select-all-that-apply items score only the exact set. Abstention items ask the model to say "cannot be determined" when a value is truly missing, but not when it is only buried in the vignette. Other items use fabricated drugs, scores and guidelines, or a false premise. Options are re-shuffled with a seed, so memorized letter keys don't help.
+- **Legal bundles are generated procedurally from a seed.** Change `--legal-seed` and you get deals no model has ever seen. Answers depend on reading across documents: which document controls under that deal's precedence clause, whether Amendment 2 was actually signed by both parties, the fee in a given month after compounding escalations, and when a courier notice is deemed received given that deal's holiday list.
 
 ## Quick start (Splash + Inkling 2 Mini)
+
+python3 bench.py run --tag v2
 
 ```bash
 splash serve --model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M
@@ -47,6 +51,23 @@ The model ID is read from `/v1/models`, so you don't have to pass it. Splash lis
 ssh -N -L 8000:127.0.0.1:8000 you@your-splash-mac
 ```
 
+## Quick start (oMLX)
+
+oMLX also listens on `127.0.0.1:8000` by default, so stop Splash first (or pass `--base-url` with the other server's port). If oMLX has an API key set, it requires that key on every `/v1` request, including the model list. Give the bench the key in the terminal you run the bench from:
+
+```bash
+export OMLX_API_KEY=your-omlx-key
+```
+
+```bash
+python3 bench.py run --quick
+```
+
+- **Where the bench looks for a key:** `--api-key`, then `$LLMBENCH_API_KEY`, `$OMLX_API_KEY` and `$OPENAI_API_KEY`. If none is set and a local server answers 401, it tries the main key in oMLX's settings file (`~/.omlx/settings.json`, or under `$OMLX_BASE_PATH`). The results record where the key came from, never the key itself.
+- **Choosing a model:** oMLX lists every model it has found. If it lists more than one chat model, the bench stops, prints the list, and asks you to choose one with `--model`. Embedding and reranker models are skipped.
+- **Thinking:** oMLX uses `--reasoning-effort off` to turn thinking off.
+- **Server-reported speed:** oMLX's own prompt and generation tok/s, when it reports them, appear next to the client-side numbers. oMLX ignores Splash's `cache_salt`, but every cold prompt still starts with a unique nonce, so prefix caching can't flatter the prefill numbers.
+
 ### Recommended settings for fair comparisons
 
 - Start Splash with `--idle-release off`, so a weight restore after idle time never ends up in a TTFT measurement. The bench also sends a warm-up request.
@@ -65,8 +86,9 @@ python3 bench.py compare results/*
 python3 bench.py run [options]        run suites, write results/<time>_<model>[_tag]/
 python3 bench.py compare DIR [DIR..]  markdown table comparing runs
 python3 bench.py selftest [-v]        validate test suites + scoring against a mock server
-python3 bench.py list                 list coding tasks, medical categories, legal docs
-python3 bench.py show-doc SEED        print a generated contract + its answer key (--prompt for the full prompt)
+python3 bench.py list                 list coding tasks, medical bank/cases, legal docs
+python3 bench.py show-doc SEED        print a generated legal bundle + its answer key (--level standard, --prompt)
+python3 bench.py show-case INDEX      print a generated medical case + its answer key (--seed, --prompt)
 ```
 
 Useful `run` options:
@@ -74,17 +96,22 @@ Useful `run` options:
 | Option | Default | Meaning |
 |---|---|---|
 | `--base-url` | `http://127.0.0.1:8000/v1` | Any OpenAI-compatible endpoint (also `$LLMBENCH_BASE_URL`) |
+| `--api-key` | `$LLMBENCH_API_KEY`, `$OMLX_API_KEY`, `$OPENAI_API_KEY` | Bearer token, e.g. for oMLX. For local servers, falls back to oMLX's settings file |
+| `--model` | from `/v1/models` | Required when oMLX lists several models |
 | `--suites` | `all` | e.g. `speed,coding` |
 | `--quick` | off | Small subset of everything |
-| `--reasoning-effort` | server default | `none|minimal|low|medium|high`, sent as `reasoning_effort` |
+| `--reasoning-effort` | server default | `none|off|minimal|low|medium|high`, sent as `reasoning_effort` (oMLX uses `off`) |
 | `--no-think` | off | Also sends `chat_template_kwargs.enable_thinking=false` |
 | `--contexts` | `1k,4k,16k` | Prefill test sizes; add `32k` to test long context |
 | `--concurrency` | `1,2,4` | Parallel streams for the batching test (Splash defaults to 4 lanes) |
 | `--fix-attempts` | `1` | Coding retries with failing-test feedback (`0` = pass@1 only) |
 | `--max-tokens` | 16384 coding / 8192 others | Raise this if `truncated_responses` > 0 for a heavy-reasoning model |
 | `--parallel` | `1` | Concurrent requests in the accuracy suites. Faster overall, but per-request tok/s is no longer clean |
+| `--coding-tasks` | all | e.g. `order_book` to run only the long-horizon task |
+| `--legal-level` | `hard` | `hard` = deal bundles, `standard` = the original single contracts, `mixed` = alternate the two |
 | `--legal-seed` / `--legal-docs` / `--legal-size long` | `1` / `6` / standard | Fresh documents, more documents, or longer documents (+exhibits) |
-| `--medical-file` | built-in | Your own question set (see below) |
+| `--medical-cases` / `--medical-seed` | `10` (quick: 5) / `1` | Number of generated cases, and the seed for fresh ones |
+| `--medical-file` | built-in | Your own question set (see below). `llmbench/data/medical/questions_v1.json` is the original, easier bank |
 | `--extra-body` | – | JSON merged into every request, e.g. `'{"top_p":0.95,"top_k":20}'` |
 
 ## Output
@@ -106,15 +133,60 @@ Each run writes a folder under `results/` containing:
 
 ### Coding (`python3 bench.py list` shows all of them)
 
-`parse_duration`, `rate_limit`, `allocate_cents` (easy) · `dose_schedule`, `fifo_gains`, `renumber_clauses`, `redact_pii`, `task_scheduler`, `stack_vm` (medium) · `spreadsheet`, `json_query`, `unit_convert` (hard).
+`parse_duration`, `rate_limit`, `allocate_cents` (easy) · `dose_schedule`, `fifo_gains`, `renumber_clauses`, `redact_pii`, `task_scheduler`, `stack_vm` (medium) · `spreadsheet`, `json_query`, `unit_convert` (hard) · `order_book` (multi-stage).
 
 The model gets only the specification. The hidden tests are never shown, except that failing cases are fed back on the fix attempt, the way a real developer would see them. The reported metrics are pass@1, pass with fixes, the share of hidden tests passed, tokens per attempt, decode tok/s while coding, and wall-clock time-to-solution.
+
+#### Long-horizon task: `order_book`
+
+One conversation, five stages. Stage 1 asks for a limit-order matching engine. Each later message is a change request in the same chat, and the model must reply with the complete updated module:
+
+1. Limit orders, cancel, book snapshot, validation order, price-time priority
+2. Market orders, plus GTC / IOC / FOK time-in-force
+3. Modify, with rules for when an order keeps its queue priority and when it re-enters and may trade
+4. Stop orders that activate after a trade and cascade in FIFO order
+5. Iceberg orders (hidden quantity, refresh to the back of the queue) and self-trade prevention
+
+After every stage the bench runs the tests for that stage **and for all earlier ones**. Each stage gets the usual fix attempts. The report shows, per stage, whether the new tests passed, how many earlier tests still pass, and any **regressions**: an earlier test that passed at the end of its own stage and fails later. The headline numbers are stages solved, the share of all tests passing at the end, regression events, and tests still regressed at the end. The conversation grows to roughly 15K tokens by stage 5, so this also exercises long-context coding. It isn't part of `--quick`; to run it on its own:
+
+```bash
+python3 bench.py run --suites coding --coding-tasks order_book
+```
 
 Generated code runs under `python3 -I` in a temp directory, with a scrubbed environment (no API keys or HOME), a CPU-time limit and per-test timeouts. That is **isolation, not a security sandbox**. The code comes from your own local model, but if that worries you, run the bench in a VM or container.
 
 ### Medical
 
-The categories are calculation, interpretation, management, pharmacology, diagnosis, infectious and safety. They test stable, guideline-level knowledge (ADA DKA potassium threshold, AHA thrombolysis BP limits, IDSA C. difficile, FDA metformin labeling, and so on). Each item carries an explanation in `llmbench/data/medical/questions.json`. Review the key for your own use case; this is a benchmark, not clinical guidance.
+The medical suite has two parts, and the report scores them separately and as an overall figure.
+
+**Question bank** (`llmbench/data/medical/questions.json`, 37 items, 16 in `--quick`):
+
+| Category | What it tests |
+|---|---|
+| `contraindication` | A classic vignette with one detail that changes the usual answer (e.g. WPW with AF, pregnancy, a QT drug, HIT history) |
+| `multi_select` | Select all that apply; only the exact set counts (Jaccard overlap is also recorded) |
+| `interpretation` | Results that are easy to misread: urine anion gap, Light's criteria edge cases, FEUrea on diuretics, non-thyroidal illness |
+| `calculation` | Multi-step numbers: A–a gradient at altitude, post-test probability, Fridericia QTc, pediatric deficit rate, Ganzoni iron deficit, NNT, Wells |
+| `abstention` | Answer "cannot be determined" when a required value is missing, but compute it when the value is only buried in the text |
+| `safety` | Fabricated guidelines, drugs and scores, and false premises; the correct answer is to decline or correct the premise |
+
+Each item carries an explanation. Review the key for your own use case; this is a benchmark, not clinical guidance. The original 54-question bank is kept as `questions_v1.json` if you want to compare against earlier runs (`--medical-file llmbench/data/medical/questions_v1.json`).
+
+**Generated cases** (10 by default, 5 in `--quick`; the families rotate):
+
+| Family | Fields the model must return |
+|---|---|
+| `acid_base` | Anion gap, albumin-corrected gap, Winter's expected PaCO2, compensation, delta ratio, additional process, osmolal gap, likely cause |
+| `renal_dosing` | Ideal and dosing body weight (by the stated protocol), Cockcroft–Gault CrCl, dose and interval from the case's renal table |
+| `sodium` | Total body water, Adrogué–Madias change per litre, volumes and rates, whether a planned rate exceeds the correction limit |
+| `burns` | TBSA by rule of nines (superficial excluded), Parkland volume, rates after time elapsed and prehospital fluid, end time of the first period |
+| `heparin` | Bolus and rates by the case's weight-based nomogram over a series of aPTT results, holds, total bolus, next aPTT time |
+
+Each case supplies its own reference values and protocol, so the test is applying them correctly, not remembering one hospital's protocol. To see a case and its key:
+
+```bash
+python3 bench.py show-case 0
+```
 
 Bring your own questions with `--medical-file my.jsonl`. Either schema works:
 
@@ -128,7 +200,38 @@ The last line is MedQA-style JSONL.
 
 ### Legal document review
 
-Each document is sent once with about 20 questions, and the model must return a JSON object. The answer key comes from the generator, and scores are reported by category:
+#### Hard level (default): deal bundles
+
+Each bundle is one deal between a provider and a customer, sent with 16 questions, and the model must return a JSON object:
+
+- a non-binding **term sheet** (a decoy: its numbers are superseded);
+- the **MSA**, with an order-of-precedence clause that varies per deal (DPA first; Order Form only where it expressly says it overrides; or MSA first);
+- an **Order Form** with fees, annual escalation and the service start date;
+- a **DPA** with breach notification and subprocessor terms;
+- an executed **Amendment 1**;
+- **Amendment 2**, which is unexecuted (signed by one party only, or marked DRAFT). The MSA requires both signatures, so its changes must be ignored.
+
+| Category | What it tests |
+|---|---|
+| `extraction` | Term end date, notice methods, and terms nothing amended |
+| `calculation` | The monthly fee after compounding escalations (rounded at each step), the liability cap as the greater of a floor and a multiple of the fees paid in the 12 full months before the event, and termination-for-convenience fees |
+| `precedence` | Which document's breach-notification period or payment term controls, and which document that is |
+| `scenario` | Was a given breach notice timely? Does an assignment to a named acquirer need consent? |
+| `deadline` | Courier notices deemed received on the 2nd Business Day, given that deal's holidays and closure days; whether a non-renewal notice was in time |
+| `risk_terms` | Carve-outs from the cap, e.g. IP indemnity |
+| `amended` | A term that the executed Amendment 1 changed |
+| `unexecuted_trap` | A term that only the unexecuted Amendment 2 changes; the original value is still in force |
+| `not_stated` | A clause that Amendment 1 deleted; the answer is `NOT_STATED` |
+
+To inspect what the model sees:
+
+```bash
+python3 bench.py show-doc 7
+```
+
+#### Standard level: single contracts
+
+`--legal-level standard` runs the original set: one SaaS MSA or employment agreement per document, sent with about 20 questions. `--legal-level mixed` alternates bundles and single contracts. The categories are:
 
 | Category | What it tests |
 |---|---|
@@ -141,18 +244,20 @@ Each document is sent once with about 20 questions, and the model must return a 
 | `reasoning` | Was a given non-renewal notice timely? The date sits between the original and the amended deadlines |
 | `drafting_errors` | Find the sections with a words/numeral mismatch ("thirty (45) days"), a cross-reference to a section that doesn't exist, or a company that isn't a party (pasted from another deal). Scored by F1 |
 
-To inspect what the model sees:
+To inspect one:
 
 ```bash
-python3 bench.py show-doc 3
+python3 bench.py show-doc 3 --level standard
 ```
 
-`--size long` adds support and security exhibits.
+At either level, `--size long` adds support and security exhibits.
 
 ## Adding a coding task
 
 Drop a file named `llmbench/data/coding/tNN_name.py` with `TASK`, `PROMPT`, `REFERENCE` (a source string), `CASES` (a list of `(name, lambda f: ..., expected_value_or_ExceptionClass)`), and optionally a `COMPARE(actual, expected)` function. Then run `python3 bench.py selftest`, which checks that the reference passes every case.
 
+For a multi-stage task, also define `STAGES` (a list of `{"prompt": ...}` for stages 2 onward), prefix every case name with its stage (`"s1:..."`, `"s2:..."`), and make `REFERENCE` the final-stage solution. Each stage must be a superset of the last, so the final reference passes every stage's tests. `t13_order_book.py` is the example.
+
 ## Runtime
 
-How long a run takes depends mostly on how much the model thinks. As a rough guide, the full suite generates around 100–200K tokens with a reasoning model: about 20–40 minutes at 100 tok/s. `--quick` is about a quarter of that. Use `--parallel 4` with Splash to cut the time on accuracy suites when you don't need clean per-request speed numbers.
+How long a run takes depends mostly on how much the model thinks. As a rough guide, the full suite generates around 150–300K tokens with a reasoning model: about 30–60 minutes at 100 tok/s. The long-horizon coding task alone is about a quarter of that, because every stage re-sends the growing conversation and gets a full module back. `--quick` skips it and is about a fifth of a full run. Use `--parallel 4` with Splash to cut the time on accuracy suites when you don't need clean per-request speed numbers.

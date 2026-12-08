@@ -1,6 +1,6 @@
 """OpenAI-compatible streaming chat client that records precise timing.
 
-Works with Splash, llama-server, LM Studio, Ollama (/v1), vLLM, MLX servers, etc.
+Works with Splash, oMLX, llama-server, LM Studio, Ollama (/v1), vLLM, MLX servers, etc.
 Only the standard library is used.
 
 Timing model (all times from time.perf_counter on the client):
@@ -14,18 +14,75 @@ Timing model (all times from time.perf_counter on the client):
   prefill tok/s = uncached prompt tokens / TTFT   (includes HTTP + queue overhead)
 
 When the server reports a llama-server style `timings` object (Splash and
-llama-server do), the server-side prompt/decode rates are recorded too.
+llama-server do), or oMLX's per-second fields in `usage`, the server-side
+prompt/decode rates are recorded too.
+
+API keys: --api-key, else $LLMBENCH_API_KEY, $OMLX_API_KEY, $OPENAI_API_KEY. If a
+loopback server answers 401 and no key was given, the main key in oMLX's
+settings file ($OMLX_BASE_PATH or ~/.omlx, settings.json -> auth.api_key) is tried.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+API_KEY_ENV = ("LLMBENCH_API_KEY", "OMLX_API_KEY", "OPENAI_API_KEY")
+# Entries in /v1/models that can't serve chat (oMLX also lists embedding models, rerankers, TTS).
+_NON_CHAT_TYPES = ("embed", "rerank", "tts", "stt", "audio", "speech", "transcri")
+
+
+def api_key_from_env(explicit: str | None = None) -> tuple[str | None, str | None]:
+    """Return (key, where it came from). The key itself is never logged."""
+    if explicit:
+        return explicit, "--api-key"
+    for name in API_KEY_ENV:
+        if os.environ.get(name):
+            return os.environ[name], f"${name}"
+    return None, None
+
+
+def omlx_settings_key() -> tuple[str | None, Path]:
+    """The main API key from oMLX's settings file, if there is one."""
+    base = Path(os.environ.get("OMLX_BASE_PATH") or Path.home() / ".omlx").expanduser()
+    path = base / "settings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, path
+    auth = data.get("auth") if isinstance(data, dict) and isinstance(data.get("auth"), dict) else {}
+    key = auth.get("api_key")
+    return (key if isinstance(key, str) and key.strip() else None), path
+
+
+def is_loopback(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
+
+
+def _http_error_detail(e: urllib.error.HTTPError) -> str:
+    try:
+        raw = e.read().decode("utf-8", errors="replace")[:1500]
+    except Exception:  # noqa: BLE001
+        raw = ""
+    try:
+        obj = json.loads(raw)
+        err = obj.get("error", obj.get("detail"))
+        if isinstance(err, dict):
+            err = err.get("message")
+        if err:
+            return str(err)
+    except (ValueError, AttributeError):
+        pass
+    return raw.strip() or str(e.reason)
 
 
 @dataclass
@@ -169,6 +226,7 @@ class Client:
         base_url: str = "http://127.0.0.1:8000/v1",
         model: str | None = None,
         api_key: str | None = None,
+        api_key_source: str | None = None,
         timeout: float = 1800.0,
         temperature: float | None = 0.0,
         seed: int | None = 1234,
@@ -179,6 +237,7 @@ class Client:
         self.base_url = normalize_base_url(base_url)
         self.model = model
         self.api_key = api_key
+        self.api_key_source = api_key_source if api_key else None
         self.timeout = timeout
         self.temperature = temperature
         self.seed = seed
@@ -205,23 +264,29 @@ class Client:
 
     def discover(self) -> dict:
         """Query /v1/models; pick the served model if none was given."""
-        info: dict = {"models": [], "context_length": None}
-        try:
-            data = self.get_json("/models")
-        except Exception as e:  # noqa: BLE001
-            raise ConnectionError(
-                f"Could not reach {self.base_url}/models ({e}). Is the server running?"
-            ) from e
-        entries = data.get("data", data if isinstance(data, list) else [])
-        for m in entries:
-            if isinstance(m, dict) and m.get("id"):
-                info["models"].append(m["id"])
+        info: dict = {"models": [], "context_length": None, "server": None}
+        data = self._get_models()
+        entries = data.get("data", []) if isinstance(data, dict) else data if isinstance(data, list) else []
+        entries = [m for m in entries if isinstance(m, dict) and m.get("id")]
+        info["models"] = [m["id"] for m in entries]
+        if any(str(m.get("owned_by", "")).lower() == "omlx" for m in entries):
+            info["server"] = "oMLX"
         chosen = None
         if self.model:
-            chosen = next((m for m in entries if isinstance(m, dict) and m.get("id") == self.model), None)
+            chosen = next((m for m in entries if m.get("id") == self.model), None)
         elif entries:
-            chosen = entries[0]
+            chat = [m for m in entries if not any(t in str(m.get("model_type") or "").lower() for t in _NON_CHAT_TYPES)]
+            chat = chat or entries
+            if len(chat) > 1 and info["server"] == "oMLX":
+                # oMLX lists every model it has discovered; picking one would load an arbitrary model.
+                listing = "\n".join(f"  {m['id']}" + (f"  (context {_find_context_length(m)})" if _find_context_length(m) else "")
+                                    for m in chat[:40])
+                raise ConnectionError(f"oMLX lists {len(chat)} models; choose one with --model:\n{listing}\n"
+                                      f"e.g. python3 bench.py run --model {chat[0]['id']}")
+            chosen = chat[0]
             self.model = chosen.get("id")
+            if len(chat) > 1:
+                self.log(f"  ! server lists {len(chat)} models; using the first, {self.model}. Pass --model to choose another.")
         if isinstance(chosen, dict):
             info["model_entry"] = chosen
             info["context_length"] = _find_context_length(chosen)
@@ -229,6 +294,44 @@ class Client:
             raise ConnectionError("Server returned no models; pass --model explicitly.")
         self.server_info = info
         return info
+
+    def _get_models(self) -> Any:
+        """GET /models, turning auth and connection failures into actionable errors."""
+        url = self.base_url + "/models"
+        try:
+            return self.get_json("/models")
+        except urllib.error.HTTPError as e:
+            code, detail = e.code, _http_error_detail(e)
+            if code not in (401, 403):
+                raise ConnectionError(f"{url} returned HTTP {code}: {detail}") from e
+        except (urllib.error.URLError, OSError) as e:
+            reason = getattr(e, "reason", e)
+            raise ConnectionError(
+                f"Could not reach {url} ({reason}). Is the server running? Splash and oMLX both listen on "
+                f"port 8000 by default; pass --base-url if yours uses another host or port."
+            ) from e
+        except ValueError as e:
+            raise ConnectionError(f"{url} did not return JSON ({e}). Is --base-url an OpenAI-compatible endpoint?") from e
+
+        # 401/403: the server wants an API key.
+        if self.api_key:
+            raise ConnectionError(
+                f"{url} rejected the API key from {self.api_key_source or 'the config'} (HTTP {code}: {detail}). "
+                f"For oMLX use the main API key or a sub key from its admin panel.")
+        if is_loopback(self.base_url):
+            key, path = omlx_settings_key()
+            if key:
+                self.api_key, self.api_key_source = key, str(path)
+                try:
+                    data = self.get_json("/models")
+                except (urllib.error.URLError, OSError, ValueError):
+                    self.api_key = self.api_key_source = None
+                else:
+                    self.log(f"  Using the oMLX API key from {path}")
+                    return data
+        raise ConnectionError(
+            f"{url} needs an API key (HTTP {code}: {detail}). Pass --api-key KEY, or set OMLX_API_KEY "
+            f"(oMLX) or LLMBENCH_API_KEY in the environment you run the bench from.")
 
     # ------------------------------------------------------------------ chat
     def chat(
@@ -399,6 +502,12 @@ class Client:
             if isinstance(ctd, dict) and ctd.get("reasoning_tokens") is not None:
                 res.reasoning_tokens = ctd.get("reasoning_tokens")
             res.token_source = "usage"
+        if isinstance(usage, dict) and not isinstance(obj.get("timings"), dict):
+            # oMLX reports its own rates inside usage instead of a llama-server `timings` object.
+            pps, gps = usage.get("prompt_tokens_per_second"), usage.get("generation_tokens_per_second")
+            if isinstance(pps, (int, float)) or isinstance(gps, (int, float)):
+                res.server_timings = {k: v for k, v in (("prompt_per_second", pps), ("predicted_per_second", gps))
+                                      if isinstance(v, (int, float))}
         timings = obj.get("timings")
         if isinstance(timings, dict):
             res.server_timings = timings

@@ -1,9 +1,10 @@
 """Executed in a separate, isolated interpreter:
 
-    python3 -I sandbox_runner.py TASK_FILE SOLUTION_FILE RESULT_FILE
+    python3 -I sandbox_runner.py TASK_FILE SOLUTION_FILE RESULT_FILE [STAGE]
 
 Loads the candidate solution, runs every case in TASK.CASES against it with a
-per-case timeout, and writes a JSON result file. Uses only the standard library
+per-case timeout, and writes a JSON result file. For a multi-stage task, STAGE=k
+runs only the cases of stages 1..k (case names are prefixed "s<n>:"). Uses only the standard library
 and never imports llmbench (the -I flag keeps the package off sys.path).
 """
 import importlib.util
@@ -41,6 +42,7 @@ def _short(x, n=300):
 
 def main():
     task_path, sol_path, out_path = sys.argv[1:4]
+    stage = int(sys.argv[4]) if len(sys.argv) > 4 else None
     result = {"load_error": None, "cases": []}
     try:
         try:
@@ -60,7 +62,10 @@ def main():
             return
         compare = getattr(task, "COMPARE", None) or (lambda a, b: a == b)
         signal.signal(signal.SIGALRM, _alarm)
-        for name, call, expected in task.CASES:
+        cases = task.CASES
+        if stage is not None:
+            cases = [c for c in cases if int(c[0].split(":", 1)[0][1:]) <= stage]
+        for name, call, expected in cases:
             rec = {"name": name, "passed": False, "message": ""}
             want_exc = isinstance(expected, type) and issubclass(expected, BaseException)
             try:

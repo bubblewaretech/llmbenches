@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import __version__, report
-from .client import Client
+from .client import Client, api_key_from_env
 from .util import slugify
 
 ALL_SUITES = ["speed", "coding", "medical", "legal"]
@@ -23,6 +23,7 @@ class Config:
     base_url: str = "http://127.0.0.1:8000/v1"
     model: str | None = None
     api_key: str | None = None
+    api_key_source: str | None = None   # where the key came from (never the key itself)
     timeout: float = 1800.0
     temperature: float | None = 0.0
     seed: int | None = 1234
@@ -50,7 +51,10 @@ class Config:
     medical_file: str | None = None
     shuffle_options: bool = True
     medical_max_tokens: int = 8192
+    medical_cases: int | None = None   # generated cases (default 10, quick 5)
+    medical_seed: int = 1
     # legal
+    legal_level: str = "hard"
     legal_docs: int | None = None
     legal_seed: int = 1
     legal_size: str = "standard"
@@ -97,18 +101,22 @@ def _csv_ints(s: str) -> list[int]:
 def run_bench(cfg: Config, ctx: RunCtx, client: Client | None = None) -> dict:
     from .suites import coding, legal, medical, speed
 
-    client = client or Client(cfg.base_url, model=cfg.model, api_key=cfg.api_key, timeout=cfg.timeout,
+    client = client or Client(cfg.base_url, model=cfg.model, api_key=cfg.api_key, api_key_source=cfg.api_key_source,
+                              timeout=cfg.timeout,
                               temperature=cfg.temperature, seed=cfg.seed, reasoning_effort=cfg.reasoning_effort,
                               extra_body=cfg.extra_body, log=ctx.log)
     info = client.discover()
-    ctx.log(f"Model: {client.model}   endpoint: {client.base_url}   context: {info.get('context_length') or 'unknown'}")
+    server = f"   server: {info['server']}" if info.get("server") else ""
+    ctx.log(f"Model: {client.model}   endpoint: {client.base_url}{server}   context: {info.get('context_length') or 'unknown'}")
+    if client.api_key:
+        ctx.log(f"API key: from {client.api_key_source or 'config'}")
     probe = client.probe()
     if probe.error:
         raise ConnectionError(f"Probe request failed: {probe.error}")
     ctx.log(f"Probe OK ({probe.metrics()['token_source']} token counts"
             f"{', server timings available' if probe.server_timings else ''}).")
     results: dict = {"meta": {
-        "bench_version": __version__, "model": client.model, "base_url": client.base_url,
+        "bench_version": __version__, "model": client.model, "base_url": client.base_url, "server": info.get("server"),
         "started": dt.datetime.now().isoformat(timespec="seconds"), "server_models": info.get("models"),
         "context_length": info.get("context_length"), "temperature": cfg.temperature, "seed": cfg.seed,
         "reasoning_effort": cfg.reasoning_effort, "tag": cfg.tag, "config": {k: v for k, v in asdict(cfg).items() if k != "api_key"},
@@ -143,14 +151,16 @@ def cmd_run(a) -> int:
     extra = json.loads(a.extra_body) if a.extra_body else {}
     if a.no_think:
         extra.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
+    api_key, api_key_source = api_key_from_env(a.api_key)
     cfg = Config(
-        base_url=a.base_url, model=a.model, api_key=a.api_key or os.environ.get("LLMBENCH_API_KEY") or os.environ.get("OPENAI_API_KEY"),
+        base_url=a.base_url, model=a.model, api_key=api_key, api_key_source=api_key_source,
         timeout=a.timeout, temperature=None if a.temperature == "server" else float(a.temperature), seed=a.seed,
         reasoning_effort=a.reasoning_effort, extra_body=extra,
         suites=[s.strip() for s in a.suites.split(",")] if a.suites != "all" else list(ALL_SUITES),
         quick=a.quick, limit=a.limit, parallel=a.parallel, out=a.out, tag=a.tag,
         fix_attempts=a.fix_attempts, coding_tasks=[t for t in (a.coding_tasks or "").split(",") if t],
-        medical_file=a.medical_file, shuffle_options=not a.no_shuffle,
+        medical_file=a.medical_file, shuffle_options=not a.no_shuffle, medical_cases=a.medical_cases,
+        medical_seed=a.medical_seed, legal_level=a.legal_level,
         legal_docs=a.legal_docs, legal_seed=a.legal_seed, legal_size=a.legal_size,
     )
     for s in cfg.suites:
@@ -168,12 +178,15 @@ def cmd_run(a) -> int:
     if a.max_tokens:
         cfg.coding_max_tokens = cfg.medical_max_tokens = cfg.legal_max_tokens = a.max_tokens
 
-    probe_client = Client(cfg.base_url, model=cfg.model, api_key=cfg.api_key, timeout=cfg.timeout)
+    probe_client = Client(cfg.base_url, model=cfg.model, api_key=cfg.api_key, api_key_source=cfg.api_key_source,
+                          timeout=cfg.timeout)
     try:
         probe_client.discover()
     except ConnectionError as e:
         print(f"ERROR: {e}")
         return 1
+    # discover() may have found a key (oMLX settings file) or settled on a model; reuse both.
+    cfg.api_key, cfg.api_key_source, cfg.model = probe_client.api_key, probe_client.api_key_source, probe_client.model
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = Path(cfg.out) / f"{stamp}_{slugify(probe_client.model or 'model')}{'_' + slugify(cfg.tag) if cfg.tag else ''}"
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -196,41 +209,58 @@ def cmd_compare(a) -> int:
 
 
 def cmd_list(a) -> int:
-    from .suites import coding, legal_docs, medical
+    from .suites import coding, legal, medical, medical_cases
 
     print("Coding tasks:")
     for t in coding.load_tasks():
-        print(f"  {t.TASK['id']:<18} {t.TASK['difficulty']:<7} {len(t.CASES):>3} hidden tests  {t.TASK['title']}")
+        if coding.is_staged(t):
+            print(f"  {t.TASK['id']:<18} {t.TASK['difficulty']:<11} {len(t.CASES):>3} hidden tests over "
+                  f"{len(t.STAGES)} stages  {t.TASK['title']}")
+        else:
+            print(f"  {t.TASK['id']:<18} {t.TASK['difficulty']:<11} {len(t.CASES):>3} hidden tests  {t.TASK['title']}")
     qs = medical.load_questions()
     cats: dict = {}
     for q in qs:
         cats[q["category"]] = cats.get(q["category"], 0) + 1
-    print(f"\nMedical questions: {len(qs)}  " + ", ".join(f"{k}={v}" for k, v in sorted(cats.items())))
-    print("\nLegal documents (default seeds 1-6, odd=MSA, even=employment):")
-    for s in range(1, 7):
-        d = legal_docs.generate(s)
-        print(f"  {d['doc_id']:<8} {len(d['text'].split()):>5} words, {len(d['questions'])} questions, "
-              f"amendment={d['meta']['amendment']}, planted errors={d['meta']['errors']}")
+    print(f"\nMedical question bank: {len(qs)}  " + ", ".join(f"{k}={v}" for k, v in sorted(cats.items())))
+    print(f"Medical generated cases (default {medical.DEFAULT_CASES}, rotating families): " + ", ".join(medical_cases.FAMILIES))
+    for i in range(5):
+        c = medical_cases.generate(i)
+        print(f"  {c['case_id']:<16} {len(c['questions'])} questions")
+    print("\nLegal documents, hard level (default seeds 1-6):")
+    for sd in range(1, 7):
+        d = legal.generate("hard", sd)
+        print(f"  {d['doc_id']:<10} {len(d['text'].split()):>5} words, {len(d['questions'])} questions, "
+              f"precedence={d['meta']['precedence']}, amendment 1 changes={d['meta']['amendment']['changes']}")
     return 0
 
 
 def cmd_show_doc(a) -> int:
-    from .suites import legal, legal_docs
+    from .suites import legal
 
-    d = legal_docs.generate(a.seed, a.size)
-    if a.prompt:
-        print(legal.build_prompt(d))
-    else:
-        print(d["text"])
+    d = legal.generate(a.level, a.seed, a.size)
+    print(legal.build_prompt(d) if a.prompt else d["text"])
     print("\n" + "=" * 30 + " ANSWER KEY " + "=" * 30)
     for k, v in d["answers"].items():
         print(f"{k:<42} {json.dumps(v):<40} [{d['categories'].get(k)}]")
     return 0
 
 
+def cmd_show_case(a) -> int:
+    from .suites import medical_cases
+
+    c = medical_cases.generate(a.index, a.seed)
+    print(medical_cases.build_prompt(c) if a.prompt else c["text"])
+    print("\n" + "=" * 30 + " ANSWER KEY " + "=" * 30)
+    for k, v in c["answers"].items():
+        tol = c["tolerance"].get(k)
+        print(f"{k:<36} {json.dumps(v):<24}" + (f" tol abs {tol[0]} / rel {tol[1]}" if tol else ""))
+    return 0
+
+
 def cmd_selftest(a) -> int:
     from . import mock_server
-    from .suites import coding, legal, legal_docs, medical
+    from .suites import coding, legal, legal_bundle, legal_docs, medical, medical_cases
 
     ok = True
 
@@ -244,20 +274,37 @@ def cmd_selftest(a) -> int:
         r = coding.run_tests(t, t.REFERENCE)
         check(r["passed"] == r["total"], f"{t.TASK['id']}: {r['passed']}/{r['total']}")
 
-    print("2. Medical question file")
+    print("2. Medical question bank and generated cases")
     qs = medical.load_questions()
     ids = [q["id"] for q in qs]
-    check(len(ids) == len(set(ids)), f"{len(qs)} questions, unique ids")
-    invalid = [q["id"] for q in qs if (q["type"] == "mcq" and (q["answer"] not in medical.LETTERS[: len(q["options"])]
-               or len(set(q["options"])) != len(q["options"])))
-               or (q["type"] == "numeric" and not isinstance(q.get("answer"), (int, float)))]
-    check(not invalid, f"answer keys valid {invalid or ''}")
+    check(len(ids) == len(set(ids)), f"{len(qs)} bank questions, unique ids")
 
-    print("3. Legal generator consistency (seeds 1-40, both sizes)")
+    def bad_key(q):
+        n = len(q.get("options") or [])
+        if q["type"] == "mcq":
+            return q["answer"] not in medical.LETTERS[:n] or len(set(q["options"])) != n
+        if q["type"] == "sata":
+            return not q["answer"] or any(x not in medical.LETTERS[:n] for x in q["answer"]) or len(set(q["options"])) != n
+        return not isinstance(q.get("answer"), (int, float))
+    invalid = [q["id"] for q in qs if bad_key(q)]
+    check(not invalid, f"bank answer keys valid {invalid or ''}")
+    for path in (medical.DATA.parent / "questions_v1.json",):
+        check(len(medical.load_questions(str(path))) > 0, f"{path.name} loads")
+    bad = []
+    for fam, gen in medical_cases.GENERATORS.items():
+        for sd in range(1, 151):
+            c = gen(sd)
+            if set(k for k, _, _ in c["questions"]) != set(c["answers"]) or any(v is None for v in c["answers"].values()):
+                bad.append(c["case_id"])
+            if medical_cases.score_case(c, c["answers"]) and mean_score(medical_cases.score_case(c, c["answers"])) != 1.0:
+                bad.append(c["case_id"] + " (key does not score itself)")
+    check(not bad, f"generated cases: 5 families x 150 seeds consistent {bad[:5] or ''}")
+
+    print("3. Legal generators (standard docs and hard bundles, seeds 1-40)")
     bad = 0
-    for s in range(1, 41):
+    for sd in range(1, 41):
         for size in ("standard", "long"):
-            d = legal_docs.generate(s, size)
+            d = legal_docs.generate(sd, size)
             keys = [k for k, _, _ in d["questions"]]
             if set(keys) != set(d["answers"]):
                 bad += 1
@@ -268,32 +315,115 @@ def cmd_selftest(a) -> int:
                     print(f"     error section {sec} not found in {d['doc_id']}")
             if len(d["meta"]["errors"]) and not d["answers"]["drafting_error_sections"]:
                 bad += 1
-    check(bad == 0, "answer keys match questions; planted error sections exist")
+            b = legal_bundle.generate_bundle(sd, size)
+            if set(k for k, _, _ in b["questions"]) != set(b["answers"]):
+                bad += 1
+                print(f"     key mismatch in {b['doc_id']}")
+            if mean_score([{"score": legal.score_field(k, t, b["answers"][k], b["answers"][k])} for k, t, _ in b["questions"]]) != 1.0:
+                bad += 1
+                print(f"     key does not score itself in {b['doc_id']}")
+    check(bad == 0, "answer keys match questions; planted error sections exist; keys score themselves")
 
     print("4. End-to-end against mock server (oracle mode: must score 100%)")
     srv, url = mock_server.start("oracle")
     cfg = Config(base_url=url, contexts=[512, 2048], decode_tokens=128, decode_repeats=1, prefill_repeats=1,
-                 concurrency=[1, 2], concurrency_tokens=64, legal_docs=6, out="")
+                 concurrency=[1, 2], concurrency_tokens=64, legal_docs=6, legal_level="mixed", medical_cases=5, out="")
     res = run_bench(cfg, RunCtx(None, verbose=a.verbose))
     srv.shutdown()
+    co, me, le = res["coding"]["summary"], res["medical"]["summary"], res["legal"]["summary"]
     check(res["speed"]["summary"]["decode_tps"] is not None, f"speed: decode {res['speed']['summary']['decode_tps']} tok/s measured")
     check(res["speed"]["cached"]["cached_tokens"], "speed: cached-prefix replay detected")
-    check(res["coding"]["summary"]["pass_at_1_pct"] == 100.0, f"coding pass@1 = {res['coding']['summary']['pass_at_1_pct']}%")
-    check(res["medical"]["summary"]["accuracy_pct"] == 100.0, f"medical accuracy = {res['medical']['summary']['accuracy_pct']}%")
-    check(res["legal"]["summary"]["accuracy_pct"] == 100.0, f"legal accuracy = {res['legal']['summary']['accuracy_pct']}%")
+    check(co["pass_at_1_pct"] == 100.0, f"coding pass@1 = {co['pass_at_1_pct']}%")
+    lh = (co.get("long_horizon") or [{}])[0]
+    check(lh.get("stages_solved") == lh.get("stages_total") and lh.get("regression_events") == 0,
+          f"long-horizon task: {lh.get('stages_solved')}/{lh.get('stages_total')} stages, {lh.get('regression_events')} regressions")
+    check(me["accuracy_pct"] == 100.0, f"medical bank accuracy = {me['accuracy_pct']}%")
+    check((me.get("cases") or {}).get("accuracy_pct") == 100.0, f"medical cases accuracy = {(me.get('cases') or {}).get('accuracy_pct')}%")
+    check(le["accuracy_pct"] == 100.0 and set(le["by_family"]) == {"bundle", "msa", "employment"},
+          f"legal accuracy = {le['accuracy_pct']}% over {sorted(le['by_family'])}")
 
     print("5. End-to-end against mock server (garbage mode: must score ~0, no crash)")
     srv, url = mock_server.start("garbage")
-    cfg = Config(base_url=url, suites=["coding", "medical", "legal"], quick=True, fix_attempts=1, out="")
+    cfg = Config(base_url=url, suites=["coding", "medical", "legal"], quick=True, fix_attempts=1, out="",
+                 coding_tasks=["parse_duration", "order_book"])
     res = run_bench(cfg, RunCtx(None, verbose=a.verbose))
     srv.shutdown()
-    check(res["coding"]["summary"]["solved_with_fixes"] == 0, "coding solves nothing")
-    check(res["medical"]["summary"]["correct"] == 0, "medical scores 0")
+    co = res["coding"]["summary"]
+    check(co["solved_with_fixes"] == 0 and co["long_horizon"][0]["stages_solved"] == 0, "coding solves nothing")
+    check(res["medical"]["summary"]["correct"] == 0 and res["medical"]["summary"]["cases"]["fields_correct"] == 0,
+          "medical scores 0")
     check((res["legal"]["summary"]["accuracy_pct"] or 0) == 0, "legal scores 0")
     md = report.summary_markdown(res)
-    check("## Headline" in md, "markdown report renders")
+    check("## Headline" in md and "Long-horizon" in md, "markdown report renders")
+
+    print("6. API keys and model discovery (oMLX-style mock server)")
+    _selftest_auth(check, mock_server)
     print("\nSELFTEST " + ("PASSED" if ok else "FAILED"))
     return 0 if ok else 1
+
+
+def _selftest_auth(check, mock_server) -> None:
+    import tempfile
+
+    from .client import ChatResult
+
+    def discover(url, **kw):
+        c = Client(url, log=lambda *_: None, **kw)
+        try:
+            return c, c.discover(), None
+        except ConnectionError as e:
+            return c, None, str(e)
+
+    saved = {k: os.environ.get(k) for k in ("OMLX_BASE_PATH", "LLMBENCH_API_KEY", "OMLX_API_KEY", "OPENAI_API_KEY")}
+    tmp = tempfile.TemporaryDirectory()
+    one = [{"id": "qwen-chat", "object": "model", "owned_by": "omlx", "model_type": "llm", "max_model_len": 40960},
+           {"id": "bge-embed", "object": "model", "owned_by": "omlx", "model_type": "embedding"}]
+    srv, url = mock_server.start("oracle", api_key="sk-test-omlx", models=one)
+    try:
+        for k in saved:
+            os.environ.pop(k, None)
+        os.environ["OMLX_BASE_PATH"] = tmp.name          # never read the real ~/.omlx
+        _, _, err = discover(url)
+        check(err and "needs an API key" in err and "OMLX_API_KEY" in err, "missing key: clear error naming OMLX_API_KEY")
+        _, _, err = discover(url, api_key="wrong", api_key_source="$OMLX_API_KEY")
+        check(err and "rejected the API key from $OMLX_API_KEY" in err, "wrong key: says which key was rejected")
+        os.environ["OMLX_API_KEY"] = "sk-test-omlx"
+        key, src = api_key_from_env(None)
+        check(key == "sk-test-omlx" and src == "$OMLX_API_KEY", "OMLX_API_KEY is picked up from the environment")
+        c, info, err = discover(url, api_key=key, api_key_source=src)
+        check(not err and c.model == "qwen-chat" and info["server"] == "oMLX" and info["context_length"] == 40960,
+              f"with key: oMLX detected, embedding model skipped, context from max_model_len ({err or c.model})")
+        check(not c.probe().error, "with key: chat request authorized")
+        os.environ.pop("OMLX_API_KEY")
+        with open(os.path.join(tmp.name, "settings.json"), "w") as f:
+            json.dump({"server": {"port": 8000}, "auth": {"api_key": "sk-test-omlx"}}, f)
+        c, info, err = discover(url)
+        check(not err and (c.api_key_source or "").endswith("settings.json"), "no key given: falls back to oMLX settings.json")
+        mock_server._State.models = one + [{"id": "llama-chat", "object": "model", "owned_by": "omlx", "model_type": "llm"}]
+        _, _, err = discover(url, api_key="sk-test-omlx")
+        check(err and "--model" in err and "llama-chat" in err and "bge-embed" not in err,
+              "several oMLX chat models: asks for --model and lists them")
+        c, _, err = discover(url, api_key="sk-test-omlx", model="llama-chat")
+        check(not err and c.model == "llama-chat", "--model picks among them")
+    finally:
+        srv.shutdown()
+        tmp.cleanup()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    _, _, err = discover("http://127.0.0.1:9/v1")
+    check(err and "Could not reach" in err and "--base-url" in err, "nothing listening: clear error")
+    r = ChatResult()
+    Client._absorb_usage(r, {"usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                                       "prompt_tokens_per_second": 900.0, "generation_tokens_per_second": 42.5}})
+    check(r.server_timings == {"prompt_per_second": 900.0, "predicted_per_second": 42.5},
+          "oMLX usage rates recorded as server timings")
+
+
+def mean_score(rows) -> float:
+    return sum(r["score"] for r in rows) / len(rows) if rows else 0.0
 
 
 def main(argv=None) -> int:
@@ -302,17 +432,19 @@ def main(argv=None) -> int:
 
     r = sub.add_parser("run", help="run the benchmark against an OpenAI-compatible endpoint")
     r.add_argument("--base-url", default=os.environ.get("LLMBENCH_BASE_URL", "http://127.0.0.1:8000/v1"),
-                   help="OpenAI-compatible endpoint (default: Splash at http://127.0.0.1:8000/v1)")
+                   help="OpenAI-compatible endpoint (default http://127.0.0.1:8000/v1, where Splash and oMLX listen)")
     r.add_argument("--model", help="model id (default: first model from /v1/models)")
-    r.add_argument("--api-key")
+    r.add_argument("--api-key", help="bearer token; default $LLMBENCH_API_KEY, $OMLX_API_KEY, $OPENAI_API_KEY, "
+                                     "then (local servers that answer 401) oMLX's ~/.omlx/settings.json")
     r.add_argument("--suites", default="all", help="comma list of speed,coding,medical,legal (default all)")
     r.add_argument("--quick", action="store_true", help="smaller subset of every suite (~10-20 min)")
     r.add_argument("--limit", type=int, help="max items per accuracy suite")
     r.add_argument("--parallel", type=int, default=1, help="concurrent requests in accuracy suites (default 1 = clean per-request speed)")
     r.add_argument("--temperature", default="0", help='sampling temperature, or "server" to use the server/model default')
     r.add_argument("--seed", type=int, default=1234)
-    r.add_argument("--reasoning-effort", choices=["none", "minimal", "low", "medium", "high"],
-                   help="sent as reasoning_effort (Splash: none disables thinking for Qwen; Inkling still reasons briefly)")
+    r.add_argument("--reasoning-effort", choices=["none", "off", "minimal", "low", "medium", "high"],
+                   help="sent as reasoning_effort (Splash: none disables thinking for Qwen, Inkling still reasons "
+                        "briefly; oMLX: off)")
     r.add_argument("--no-think", action="store_true", help="also send chat_template_kwargs.enable_thinking=false")
     r.add_argument("--extra-body", help="JSON merged into every request body, e.g. '{\"top_p\":0.95}'")
     r.add_argument("--max-tokens", type=int, help="max output tokens for accuracy suites (default 16384 coding / 8192 others)")
@@ -324,6 +456,10 @@ def main(argv=None) -> int:
     r.add_argument("--coding-tasks", help="coding: comma list of task ids")
     r.add_argument("--medical-file", help="medical: your own .json/.jsonl question file")
     r.add_argument("--no-shuffle", action="store_true", help="medical: keep original option order")
+    r.add_argument("--medical-cases", type=int, help="medical: number of generated multi-step cases (default 10, quick 5, 0 = none)")
+    r.add_argument("--medical-seed", type=int, default=1, help="medical: first case seed; change it for fresh, never-seen cases")
+    r.add_argument("--legal-level", choices=["hard", "standard", "mixed"], default="hard",
+                   help="legal: hard = deal bundles with scenario questions (default); standard = single contracts (v1)")
     r.add_argument("--legal-docs", type=int, help="legal: number of generated documents (default 6)")
     r.add_argument("--legal-seed", type=int, default=1, help="legal: first seed; change it for fresh, never-seen documents")
     r.add_argument("--legal-size", choices=["standard", "long"], default="standard", help="legal: long adds exhibits (~+2.5K tokens)")
@@ -344,9 +480,16 @@ def main(argv=None) -> int:
 
     d = sub.add_parser("show-doc", help="print a generated legal document and its answer key")
     d.add_argument("seed", type=int)
+    d.add_argument("--level", choices=["hard", "standard"], default="hard")
     d.add_argument("--size", choices=["standard", "long"], default="standard")
     d.add_argument("--prompt", action="store_true", help="print the full prompt sent to the model")
     d.set_defaults(fn=cmd_show_doc)
+
+    sc = sub.add_parser("show-case", help="print a generated medical case and its answer key")
+    sc.add_argument("index", type=int, help="case number in a run (0-based; families rotate)")
+    sc.add_argument("--seed", type=int, default=1, help="the run's --medical-seed")
+    sc.add_argument("--prompt", action="store_true", help="print the full prompt sent to the model")
+    sc.set_defaults(fn=cmd_show_case)
 
     a = p.parse_args(argv)
     return a.fn(a)

@@ -5,6 +5,8 @@ mode="garbage" -> answers nonsense (pipeline must score ~0 and not crash)
 
 Emulates: reasoning_content deltas, usage (stream_options.include_usage), llama-server style
 `timings`, max_tokens truncation, prefix caching keyed by cache_salt, and a context limit.
+start(..., api_key=..., models=[...]) emulates an oMLX-style server: bearer key required on
+/v1/*, OpenAI-shaped 401 bodies, and a custom /v1/models list.
 """
 from __future__ import annotations
 
@@ -25,6 +27,8 @@ class _State:
     lock = threading.Lock()
     token_delay = 0.0004
     prefill_delay_per_tok = 0.00002
+    api_key: str | None = None
+    models: list | None = None
 
 
 def _answer(messages) -> str:
@@ -51,15 +55,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _authorized(self) -> bool:
+        if _State.api_key is None:
+            return True
+        auth = self.headers.get("Authorization", "")
+        sent = auth[7:] if auth.startswith("Bearer ") else self.headers.get("x-api-key")
+        if sent == _State.api_key:
+            return True
+        msg = "API key required" if sent is None else "Invalid API key"
+        self._json(401, {"error": {"message": msg, "type": "authentication_error", "param": None, "code": None}})
+        return False
+
     def do_GET(self):
+        if not self._authorized():
+            return
         if self.path.rstrip("/").endswith("/models"):
-            self._json(200, {"object": "list", "data": [{"id": "mock-model", "object": "model", "context_length": CONTEXT}]})
+            data = _State.models or [{"id": "mock-model", "object": "model", "context_length": CONTEXT}]
+            self._json(200, {"object": "list", "data": data})
         else:
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(n) or b"{}")
+        if not self._authorized():
+            return
         if not self.path.rstrip("/").endswith("/chat/completions"):
             return self._json(404, {"error": "not found"})
         msgs = body.get("messages", [])
@@ -118,9 +138,11 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
 
-def start(mode: str = "oracle", port: int = 0):
+def start(mode: str = "oracle", port: int = 0, api_key: str | None = None, models: list | None = None):
     _State.mode = mode
     _State.seen = set()
+    _State.api_key = api_key
+    _State.models = models
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.daemon_threads = True
     th = threading.Thread(target=srv.serve_forever, daemon=True)

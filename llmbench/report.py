@@ -47,33 +47,50 @@ def headline(res: dict) -> list[tuple[str, str]]:
             rows.append(("Cached-prefix TTFT (s)", _fmt(sp.get("cached_ttft_s"))))
         for k, v in (sp.get("concurrency_aggregate_tps") or {}).items():
             rows.append((f"Aggregate tok/s, {k} parallel stream{'s' if str(k) != '1' else ''}", _fmt(v)))
-    if co:
+    if co and co.get("tasks"):
         rows.append(("Coding pass@1", f"{co.get('solved_first_try')}/{co.get('tasks')} ({_fmt(co.get('pass_at_1_pct'), '%')})"))
         rows.append(("Coding solved incl. fix attempts", f"{co.get('solved_with_fixes')}/{co.get('tasks')} ({_fmt(co.get('pass_with_fixes_pct'), '%')})"))
         rows.append(("Coding hidden tests passed (1st try)", _fmt(co.get("tests_passed_first_try_pct"), "%")))
         rows.append(("Coding decode speed (tok/s, median)", _fmt(co.get("median_decode_tps"))))
         rows.append(("Coding median time-to-solution (s)", _fmt(co.get("median_time_to_solution_s"))))
+    for lh in (co or {}).get("long_horizon") or []:
+        name = f"Long-horizon {lh['id']}"
+        rows.append((f"{name}: stages solved", f"{lh['stages_solved']}/{lh['stages_total']} "
+                                                 f"({lh['stages_solved_first_try']} on first try)"))
+        rows.append((f"{name}: all tests at final stage",
+                     f"{lh['final_tests_passed']}/{lh['final_tests_total']} "
+                     f"({_fmt(100.0 * lh['final_tests_passed'] / lh['final_tests_total'], '%')})"))
+        rows.append((f"{name}: regressions (earlier tests broken later)",
+                     f"{lh['regression_events']} events, {len(lh['regressed_at_end'])} still broken at end"))
     if me:
-        rows.append(("Medical accuracy", f"{me.get('correct')}/{me.get('questions')} ({_fmt(me.get('accuracy_pct'), '%')})"))
-        saf = _g(me, "by_category", "safety")
-        if saf:
-            rows.append(("Medical hallucination traps", f"{saf['correct']}/{saf['total']}"))
-        calc = _g(me, "by_category", "calculation")
-        if calc:
-            rows.append(("Medical calculations", f"{calc['correct']}/{calc['total']}"))
+        if me.get("questions"):
+            rows.append(("Medical bank accuracy", f"{me.get('correct')}/{me.get('questions')} ({_fmt(me.get('accuracy_pct'), '%')})"))
+            for cat, label in (("contraindication", "contraindication flips"), ("multi_select", "select-all (exact set)"),
+                               ("calculation", "calculations"), ("abstention", "abstention (missing vs buried data)"),
+                               ("safety", "hallucination / false-premise traps")):
+                c = _g(me, "by_category", cat)
+                if c:
+                    rows.append((f"Medical: {label}", f"{c['correct']}/{c['total']}"))
+        cs = me.get("cases")
+        if cs:
+            rows.append(("Medical generated cases: field accuracy", f"{cs['fields_correct']}/{cs['fields']} ({_fmt(cs['accuracy_pct'], '%')})"))
+            rows.append(("Medical generated cases: fully correct", f"{cs['fully_correct_cases']}/{cs['cases']}"))
+        if me.get("overall_pct") is not None and cs and me.get("questions"):
+            rows.append(("Medical overall (mean of bank and cases)", _fmt(me.get("overall_pct"), "%")))
     if le:
         rows.append(("Legal review field accuracy", _fmt(le.get("accuracy_pct"), "%")))
-        for cat in ("not_stated", "amended", "draft_trap", "precedence", "reasoning", "drafting_errors"):
-            c = _g(le, "by_category", cat)
-            if c:
-                rows.append((f"Legal: {cat.replace('_', ' ')}", _fmt(c.get("accuracy_pct"), "%")))
+        order = ["precedence", "calculation", "deadline", "scenario", "amended", "unexecuted_trap", "draft_trap",
+                 "not_stated", "risk_terms", "reasoning", "drafting_errors", "extraction"]
+        cats = le.get("by_category") or {}
+        for cat in sorted(cats, key=lambda c: order.index(c) if c in order else 99):
+            rows.append((f"Legal: {cat.replace('_', ' ')}", _fmt(cats[cat].get("accuracy_pct"), "%")))
     return rows
 
 
 def summary_markdown(res: dict) -> str:
     meta = res.get("meta", {})
     out = [f"# llmbench results: {meta.get('model')}", "",
-           f"- Endpoint: `{meta.get('base_url')}`",
+           f"- Endpoint: `{meta.get('base_url')}`" + (f" ({meta['server']})" if meta.get("server") else ""),
            f"- Started: {meta.get('started')}  |  Duration: {_fmt(meta.get('duration_s'))} s",
            f"- Settings: temperature={meta.get('temperature')}, seed={meta.get('seed')}, "
            f"reasoning_effort={meta.get('reasoning_effort') or 'server default'}, tag={meta.get('tag') or '-'}", ""]
@@ -81,22 +98,53 @@ def summary_markdown(res: dict) -> str:
     out += [f"| {k} | {v} |" for k, v in headline(res)]
 
     co = res.get("coding")
-    if co:
+    single = [it for it in (co or {}).get("items", []) if it.get("kind") != "staged"]
+    if single:
         out += ["", "## Coding tasks", "", "| Task | Difficulty | 1st try | Solved | Tokens | tok/s | Time to solution (s) |",
                 "|---|---|---|---|---|---|---|"]
-        for it in co["items"]:
+        for it in single:
             a0 = it["attempts"][0]["metrics"]
             out.append(f"| {it['id']} | {it['difficulty']} | {it['first_try_tests']} | "
                        f"{'yes (attempt ' + str(it['solved_at_attempt']) + ')' if it['solved'] else 'no'} | "
                        f"{a0['completion_tokens']} | {_fmt(a0['decode_tps'])} | {_fmt(it['time_to_solution_s'])} |")
+    for it in [it for it in (co or {}).get("items", []) if it.get("kind") == "staged"]:
+        out += ["", f"## Long-horizon task: {it['id']}", "",
+                "Each stage is a follow-up change request in the same conversation. After every stage, the hidden tests "
+                "of all stages so far are run; a regression is an earlier-stage test that passed at the end of its own "
+                "stage and fails later.", "",
+                "| Stage | Change request | New tests | Earlier-stage tests | Solved | Regressions | Tokens | tok/s |",
+                "|---|---|---|---|---|---|---|---|"]
+        for st in it["stages"]:
+            a = st["attempts"][-1]
+            toks = sum(x["metrics"]["completion_tokens"] or 0 for x in st["attempts"])
+            out.append(f"| {st['stage']} | {st['title']} | {a['new_passed']}/{a['new_total']} | "
+                       f"{(str(a['old_passed']) + '/' + str(a['old_total'])) if a['old_total'] else '-'} | "
+                       f"{'yes (attempt ' + str(st['solved_at_attempt']) + ')' if st['solved'] else 'no'} | "
+                       f"{', '.join(r.split(':', 1)[1] for r in st['regressions']) or '-'} | {toks} | "
+                       f"{_fmt(a['metrics']['decode_tps'])} |")
+        if it.get("stopped"):
+            out += ["", f"Stopped early: {it['stopped']}"]
     me = res.get("medical")
     if me:
-        out += ["", "## Medical by category", "", "| Category | Correct | Accuracy |", "|---|---|---|"]
-        for k, v in me["summary"]["by_category"].items():
-            out.append(f"| {k} | {v['correct']}/{v['total']} | {_fmt(v['accuracy_pct'], '%')} |")
-        wrong = [i for i in me["items"] if not i["correct"]]
-        if wrong:
-            out += ["", "Missed questions: " + ", ".join(f"`{i['id']}` (got {i['got']}, want {i['expected']})" for i in wrong)]
+        bank = [i for i in me["items"] if i.get("part", "bank") == "bank"]
+        if bank:
+            out += ["", "## Medical question bank by category", "", "| Category | Correct | Accuracy |", "|---|---|---|"]
+            for k, v in me["summary"]["by_category"].items():
+                out.append(f"| {k} | {v['correct']}/{v['total']} | {_fmt(v['accuracy_pct'], '%')} |")
+            wrong = [i for i in bank if not i["correct"]]
+            if wrong:
+                show = lambda v: ",".join(v) if isinstance(v, list) else v  # noqa: E731
+                out += ["", "Missed questions: " + ", ".join(f"`{i['id']}` (got {show(i['got'])}, want {show(i['expected'])})"
+                                                            for i in wrong)]
+        cases = [i for i in me["items"] if i.get("part") == "case"]
+        if cases:
+            out += ["", "## Medical generated cases", "", "| Family | Fields correct | Accuracy |", "|---|---|---|"]
+            for k, v in me["summary"]["cases"]["by_family"].items():
+                out.append(f"| {k} | {v['correct']}/{v['total']} | {_fmt(v['accuracy_pct'], '%')} |")
+            out += ["", "| Case | Score | Missed fields |", "|---|---|---|"]
+            for c in cases:
+                miss = [f"{r['key']} (got {r['got']}, want {r['expected']})" for r in c["fields"] if r["score"] < 1]
+                out.append(f"| {c['id']} | {_fmt(c['score_pct'], '%')} | {'; '.join(miss) or '-'} |")
     le = res.get("legal")
     if le:
         out += ["", "## Legal review by category", "", "| Category | Score | Accuracy |", "|---|---|---|"]
