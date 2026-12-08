@@ -41,6 +41,8 @@ leading zero limbs (zeros at the high end), and an empty array (n == 0) is the v
 
 Example: a = {0x00000000, 0x00000001} is 2^32. bn_to_dec writes "4294967296" and returns 10.
 bn_mul with a = b = {0xFFFFFFFF} writes dst = {0x00000001, 0xFFFFFFFE} and returns 2.
+
+Test inputs have at most 16 limbs (strings of at most 160 characters), so speed is not a concern.
 '''
 
 REFERENCE = r'''

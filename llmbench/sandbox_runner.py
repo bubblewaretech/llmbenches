@@ -65,7 +65,8 @@ def main():
                     f = rv.Program(fh.read(), externs=getattr(task, "EXTERNS", ()),
                                    steps=getattr(task, "STEPS", rv.DEFAULT_STEPS))
             except rv.AsmError as e:
-                result["load_error"] = f"assembler error: {e}"[:1500]
+                msg = str(e)   # "N errors\nline ...: ..." when there are several
+                result["load_error"] = (f"assembler: {msg}" if msg[:1].isdigit() else f"assembler error: {msg}")[:3000]
                 return
             except BaseException as e:  # noqa: BLE001
                 result["load_error"] = f"assembler crashed: {type(e).__name__}: {e}"[:1500]

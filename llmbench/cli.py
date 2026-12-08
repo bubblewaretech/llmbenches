@@ -324,6 +324,15 @@ def cmd_selftest(a) -> int:
         # a few identity cases (empty / already sorted input) are legitimately passed by a no-op
         check(r["passed"] <= 0.25 * r["total"], f"{t.TASK['id']}: return-0 stub passes {r['passed']}/{r['total']}")
 
+    from . import rv32
+    try:
+        rv32.Program("    .text\nf:\n    andi a0, a0, a1\n    addi a0, a0, 5000\n    ret\n")
+        err = ""
+    except rv32.AsmError as e:
+        err = str(e)
+    check(err.startswith("2 errors") and "use 'and' for a register" in err and "line 4:" in err,
+          "assembler reports every error at once, with hints")
+
     print("2. Medical question bank and generated cases")
     qs = medical.load_questions()
     ids = [q["id"] for q in qs]
@@ -408,6 +417,9 @@ def cmd_selftest(a) -> int:
     co = res["coding"]["summary"]
     check(co["solved_with_fixes"] == 0 and all(lh["stages_solved"] == 0 for lh in co["long_horizon"]),
           "coding solves nothing (python, asm, staged python, staged asm)")
+    bn = next(it for it in res["coding"]["items"] if it["id"] == "bignum")
+    check([x["retry"] for x in bn["attempts"]] == ["build", "fix", None],
+          "code that does not assemble gets one free retry before the fix attempt")
     check(res["medical"]["summary"]["correct"] == 0 and res["medical"]["summary"]["cases"]["fields_correct"] == 0,
           "medical scores 0")
     check((res["legal"]["summary"]["accuracy_pct"] or 0) == 0, "legal scores 0")

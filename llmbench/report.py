@@ -63,8 +63,13 @@ def headline(res: dict) -> list[tuple[str, str]]:
                              f"{d['solved_first_try']}/{d['tasks']} / {d['solved']}/{d['tasks']}"))
                 rows.append((f"Coding {label}: hidden tests 1st try / final",
                              f"{_fmt(d['tests_first_try_pct'], '%')} / {_fmt(d['tests_final_pct'], '%')}"))
+                if "built_first_try" in d:
+                    rows.append((f"Coding {label}: {'assembled' if lang == 'asm' else 'loaded'} on 1st try",
+                                 f"{d['built_first_try']}/{d['tasks']}"))
         if co.get("truncated_responses"):
             rows.append(("Coding responses cut off at max tokens", str(co["truncated_responses"])))
+        if co.get("build_retries"):
+            rows.append(("Coding free retries for code that did not assemble/load", str(co["build_retries"])))
         if co.get("no_answer_responses"):
             rows.append(("Coding replies with no answer (token budget spent reasoning)",
                          f"{co['no_answer_responses']}"

@@ -122,7 +122,7 @@ Useful `run` options:
 | `--no-think` | off | Also sends `chat_template_kwargs.enable_thinking=false` |
 | `--contexts` | `1k,4k,16k` | Prefill test sizes; add `32k` to test long context |
 | `--concurrency` | `1,2,4` | Parallel streams for the batching test (Splash defaults to 4 lanes) |
-| `--fix-attempts` | `1` | Coding retries with failing-test feedback (`0` = pass@1 only) |
+| `--fix-attempts` | `1` | Coding retries with failing-test feedback (`0` = pass@1 only). Code that doesn't assemble or load also gets one free retry with the error list, per task or stage (none when this is `0`) |
 | `--max-tokens` | 32768 coding / 16384 others | Per-reply cap, reasoning included. The coding prompt tells the model its budget. If coding replies still end with "no answer", see [When a model runs out of tokens](#when-a-model-runs-out-of-tokens) before raising it. Lower it if your server rejects requests above its context size |
 | `--parallel` | `1` | Concurrent requests in the accuracy suites. Faster overall, but per-request tok/s is no longer clean |
 | `--coding-level` | `expert` | `expert` = 7 asm tasks + the asm VM + linker + order book, `standard` = the original 12 Python tasks + order book, `mixed` = all of them |
@@ -171,7 +171,7 @@ The two long-horizon tasks also run at expert level: `asm_vm` (below) and `order
 
 **Standard level** (`--coding-level standard`): `parse_duration`, `rate_limit`, `allocate_cents` (easy) · `dose_schedule`, `fifo_gains`, `renumber_clauses`, `redact_pii`, `task_scheduler`, `stack_vm` (medium) · `spreadsheet`, `json_query`, `unit_convert` (hard) · `order_book` (multi-stage). Most capable models now solve nearly all of these, which is why they are no longer the default.
 
-The model gets only the specification. The hidden tests are never shown, except that failing cases are fed back on the fix attempt, the way a real developer would see them. The reported metrics are pass@1, pass with fixes, the share of hidden tests passed (first try and after fixes), split by language, plus tokens per attempt, decode tok/s while coding, and wall-clock time-to-solution.
+The model gets only the specification. The hidden tests are never shown, except that failing cases are fed back on the fix attempt, the way a real developer would see them. The reported metrics are pass@1, pass with fixes, the share of hidden tests passed (first try and after fixes), and how often the first reply assembled (asm) or loaded (Python), all split by language. Tokens per attempt, decode tok/s while coding, and wall-clock time-to-solution are reported too.
 
 #### How assembly is run
 
@@ -179,9 +179,9 @@ The bench includes a small two-pass assembler and an RV32IM emulator in pure Pyt
 
 - **ILP32 calling convention.** `s0`–`s11`, `gp`, `tp` and `sp` must be preserved, and they hold canary values to check that. Caller-saved registers start as poison. Host callbacks (comparators, `malloc`/`free`, the VM's host function) clobber every caller-saved register, including `ra`, and require `sp` to be 16-byte aligned.
 - **Memory.** Inputs are read-only, every buffer has unmapped guard bytes on both sides, the null page and the caller's frame are unmapped, and misaligned word or halfword accesses fault. A freed buffer can't be touched again.
-- **Limits.** Each call has an instruction budget (a few million steps), so an infinite loop fails quickly.
+- **Limits.** Each call has an instruction budget (a few million steps), so an infinite loop fails quickly. The budget is at least 10x what the reference solutions use (100x or more for most tasks), and the prompt says so. That way a model doesn't waste its reasoning on speed. Tasks with a real performance rule, such as `msort`'s comparison budget, state it.
 
-Errors come back as the faulting address, which buffer it belongs to, and the source line. Assembler errors include hints when a model uses x86, ARM, RV64 or Zbb instructions.
+Errors come back as the faulting address, which buffer it belongs to, and the source line. Like GNU `as`, the assembler reports every bad line at once (up to 15), not just the first. It adds hints for common slips: `andi` with a register operand, immediates out of range, and x86, ARM, RV64 or Zbb instructions. One assembler error means no test can run, so a reply that doesn't assemble gets one free retry with the full error list. Without it, a single typo would use up the only fix attempt. The report counts how many first replies assembled.
 
 #### Long-horizon tasks: `asm_vm` and `order_book`
 
@@ -224,6 +224,7 @@ It prints, per request, the tokens used, the reasoning and answer lengths, a rep
 
 - **Repetitive (8x or more):** the model is looping. More tokens won't help. Try `--reasoning-effort low` (or `none`/`off`), or `--temperature server`, since greedy decoding (temperature 0) makes loops more likely for some models.
 - **Not repetitive, with a draft:** the model was making progress but is slow. The recovery turn usually rescues this. `--max-tokens 65536` gives it more room, but doubles the worst-case time per attempt (about 16 minutes at 65 tok/s).
+- **Not repetitive, deep in a side problem:** read the `--tail`. One example is a model hand-computing reciprocal constants to make bignum's division fast. If the spec left something open (speed, input sizes), state it in the task prompt. That is how bignum's input limits and the "step limit is generous" line were added.
 - **Not repetitive, no draft:** still planning when the budget ran out. Try a lower reasoning effort first.
 
 Each setting is a different configuration, so give each run its own `--tag` and compare them.

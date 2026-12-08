@@ -61,7 +61,9 @@ ASM_ENV = """Target and test harness (the same for every assembly task):
   Halfword and word loads/stores must be naturally aligned (2 / 4 bytes) or they fault. .text and .rodata are
   read-only. Registers hold garbage on entry apart from the arguments, sp and ra.
 - Every test starts from a fresh copy of your program, so static data is re-initialised for each test (but
-  persists across the calls made within one test). Each call may execute at most {steps:,} instructions.
+  persists across the calls made within one test). Each call may execute at most {steps:,} instructions. That
+  limit only stops runaway loops: it is at least ten times what a straightforward implementation needs, so
+  write simple, correct code rather than fast code (a task states any performance rule it has).
 - Define every required function as a label in .text (.globl is optional). Helper functions and data are fine.
 """
 
@@ -204,6 +206,7 @@ def run_tests(task, code: str, timeout: float | None = None, stage: int | None =
         "passed": sum(1 for c in cases if c["passed"]),
         "total": total,
         "load_error": res.get("load_error"),
+        "build_error": bool(res.get("load_error")),   # did not assemble / import / define the labels
         "cases": cases,
     }
 
@@ -249,7 +252,27 @@ def _ask_and_test(client, cfg, task, messages, stage=None):
                             + (" (reasoning was repeating itself)" if info["reasoning_loop"] else "")}
     else:
         tr = run_tests(task, code, stage=stage)
+    info["build_error"] = bool(tr.get("build_error")) and not info["cut_off"]
     return r, code, m, tr, info
+
+
+BUILD_RETRIES = 1   # extra retries, per task or stage, for code that does not assemble/load
+
+
+def _retry_budget(cfg) -> dict:
+    return {"fix": cfg.fix_attempts, "build": BUILD_RETRIES if cfg.fix_attempts > 0 else 0}
+
+
+def _next_retry(info: dict, budget: dict) -> str | None:
+    """'build': a free retry because the code did not assemble or load (a developer would run the assembler
+    before submitting; GNU as lists every error at once), 'fix': a normal fix attempt, None: out of attempts."""
+    if info.get("build_error") and budget["build"] > 0:
+        budget["build"] -= 1
+        return "build"
+    if budget["fix"] > 0:
+        budget["fix"] -= 1
+        return "fix"
+    return None
 
 
 def _log_tail(m: dict, tr: dict, info: dict) -> str:
@@ -289,8 +312,11 @@ def feedback_message(tr: dict, task=None, r=None, info=None, stage=None) -> str:
     asm = task is not None and is_asm(task)
     if r is not None and info and info["cut_off"]:
         return budget_message(task, r, tr, info, stage)
-    if tr.get("load_error"):
-        body = f"Your {'program could not be assembled' if asm else 'code could not be loaded'} or run:\n{tr['load_error']}"
+    if tr.get("build_error"):
+        body = (f"Your program could not be assembled:\n{tr['load_error']}\n\nFix every error listed." if asm
+                else f"Your code could not be loaded:\n{tr['load_error']}")
+    elif tr.get("load_error"):
+        body = f"Your {'program' if asm else 'code'} could not be run:\n{tr['load_error']}"
     else:
         fails = [c for c in tr["cases"] if not c["passed"]][:5]
         body = (f"Your solution passed {tr['passed']}/{tr['total']} hidden tests. Failing cases (up to 5):\n"
@@ -307,10 +333,13 @@ def _run_task(client, cfg, ctx, task) -> dict:
     messages = [{"role": "system", "content": system_prompt(task)},
                 {"role": "user", "content": build_prompt(task, cfg)}]
     attempts = []
-    for attempt in range(1 + cfg.fix_attempts):
+    budget = _retry_budget(cfg)
+    attempt = 0
+    while True:
+        attempt += 1
         r, code, m, tr, info = _ask_and_test(client, cfg, task, messages)
         attempts.append({
-            "attempt": attempt + 1,
+            "attempt": attempt,
             "passed": tr["passed"],
             "total": tr["total"],
             "load_error": tr.get("load_error"),
@@ -319,16 +348,19 @@ def _run_task(client, cfg, ctx, task) -> dict:
             "metrics": m,
             "code": code,
         })
-        ctx.transcript("coding", f"{tid}#{attempt + 1}", messages, r)
+        ctx.transcript("coding", f"{tid}#{attempt}", messages, r)
+        done = tr["passed"] == tr["total"] or bool(r.error)
+        retry = None if done else _next_retry(info, budget)
+        attempts[-1]["retry"] = retry
         status = "PASS" if tr["passed"] == tr["total"] else f"{tr['passed']}/{tr['total']}"
-        ctx.log(f"  [{tid}] attempt {attempt + 1}: {status} | {_log_tail(m, tr, info)}")
-        if tr["passed"] == tr["total"] or r.error:
+        ctx.log(f"  [{tid}] attempt {attempt}: {status} | {_log_tail(m, tr, info)}"
+                + (" [free retry: did not assemble/load]" if retry == "build" else ""))
+        if retry is None:
             break
-        if attempt < cfg.fix_attempts:
-            messages = messages + [
-                {"role": "assistant", "content": r.content or NO_ANSWER},
-                {"role": "user", "content": feedback_message(tr, task, r, info)},
-            ]
+        messages = messages + [
+            {"role": "assistant", "content": r.content or NO_ANSWER},
+            {"role": "user", "content": feedback_message(tr, task, r, info)},
+        ]
     solved_at = next((a["attempt"] for a in attempts if a["passed"] == a["total"]), None)
     return {
         "id": tid,
@@ -364,30 +396,34 @@ def _run_staged_task(client, cfg, ctx, task) -> dict:
         messages = messages + [{"role": "user", "content": build_stage_prompt(task, k, cfg)}]
         names = [c[0] for c in stage_cases(task, k)]
         attempts = []
-        for attempt in range(1 + cfg.fix_attempts):
+        budget = _retry_budget(cfg)
+        attempt = 0
+        while True:
+            attempt += 1
             r, code, m, tr, info = _ask_and_test(client, cfg, task, messages, k)
             res = {c["name"]: c["passed"] for c in tr["cases"]}
             new = [nm for nm in names if nm.startswith(f"s{k}:")]
             old = [nm for nm in names if not nm.startswith(f"s{k}:")]
             attempts.append({
-                "attempt": attempt + 1, "passed": tr["passed"], "total": tr["total"],
+                "attempt": attempt, "passed": tr["passed"], "total": tr["total"],
                 "new_passed": sum(1 for nm in new if res.get(nm)), "new_total": len(new),
                 "old_passed": sum(1 for nm in old if res.get(nm)), "old_total": len(old),
                 "load_error": tr.get("load_error"),
                 "failures": [c for c in tr["cases"] if not c["passed"]][:10],
                 **info, "results": res, "metrics": m, "code": code,
             })
-            ctx.transcript("coding", f"{tid}#stage{k}.{attempt + 1}", messages, r)
+            ctx.transcript("coding", f"{tid}#stage{k}.{attempt}", messages, r)
             messages = messages + [{"role": "assistant", "content": r.content or NO_ANSWER}]
             a = attempts[-1]
-            ctx.log(f"  [{tid}] stage {k}/{n} attempt {attempt + 1}: "
+            done = tr["passed"] == tr["total"] or bool(r.error)
+            retry = a["retry"] = None if done else _next_retry(info, budget)
+            ctx.log(f"  [{tid}] stage {k}/{n} attempt {attempt}: "
                     f"{'PASS' if tr['passed'] == tr['total'] else str(tr['passed']) + '/' + str(tr['total'])} "
                     f"(new {a['new_passed']}/{a['new_total']}, earlier stages {a['old_passed']}/{a['old_total']}) | "
-                    + _log_tail(m, tr, info))
-            if tr["passed"] == tr["total"] or r.error:
+                    + _log_tail(m, tr, info) + (" [free retry: did not assemble/load]" if retry == "build" else ""))
+            if retry is None:
                 break
-            if attempt < cfg.fix_attempts:
-                messages = messages + [{"role": "user", "content": feedback_message(tr, task, r, info, k)}]
+            messages = messages + [{"role": "user", "content": feedback_message(tr, task, r, info, k)}]
         final = attempts[-1]
         regressions = [nm for nm in names if not nm.startswith(f"s{k}:")
                        and own_stage_pass.get(nm) and not final["results"].get(nm)]
@@ -507,8 +543,12 @@ def _summarize_single(items: list, wall: float | None = None) -> dict:
     by_lang: dict = {}
     for it in items:
         d = by_lang.setdefault(it.get("lang", "python"), {"tasks": 0, "solved_first_try": 0, "solved": 0,
-                                                         "tests_first": 0, "tests_final": 0, "tests_total": 0})
+                                                         "built_first_try": 0, "tests_first": 0, "tests_final": 0,
+                                                         "tests_total": 0})
         d["tasks"] += 1
+        a0 = it["attempts"][0]
+        d["built_first_try"] += int(bool(a0.get("code", "").strip()) and not a0.get("no_answer")
+                                    and not a0.get("build_error") and not (a0.get("load_error") or "").startswith("request failed"))
         d["solved_first_try"] += int(it["solved_first_try"])
         d["solved"] += int(it["solved"])
         d["tests_first"] += it["attempts"][0]["passed"]
@@ -546,6 +586,7 @@ def _summarize_single(items: list, wall: float | None = None) -> dict:
         "truncated_responses": sum(1 for a in all_attempts if a["metrics"]["finish_reason"] == "length"),
         "no_answer_responses": sum(1 for a in all_attempts if a.get("no_answer")),
         "repetitive_reasoning": sum(1 for a in all_attempts if a.get("reasoning_loop")),
+        "build_retries": sum(1 for a in all_attempts if a.get("retry") == "build"),
         "wall_time_s": rnd(wall, 1) if wall is not None else None,
     }
 

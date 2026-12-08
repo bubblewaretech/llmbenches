@@ -633,7 +633,9 @@ class _Assembler:
     # ---------------------------------------------------------------- encoders
     def imm_check(self, v, lo, hi, what):
         if self.final and not lo <= v <= hi:
-            raise _E(f"immediate {v} out of range for {what} ({lo}..{hi})")
+            hint = ("; put larger constants in a register with li" if what in I_ALU else
+                    "; form the address in a register first" if what in LOADS or what in STORES else "")
+            raise _E(f"immediate {v} out of range for {what} ({lo}..{hi}){hint}")
 
     def enc_r(self, f7, rs2, rs1, f3, rd):
         return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x33
@@ -688,6 +690,7 @@ class _Assembler:
         sec, stack = "text", []
         self.line_map = {}
         self.text_labels = []
+        errors = []   # like GNU as, report every bad line at once (only the final pass raises)
         for idx, st in enumerate(self.stmts):
             self.idx = idx
             for lab in st.labels:
@@ -696,9 +699,11 @@ class _Assembler:
                     num.setdefault(lab, []).append((idx, addr))
                     continue
                 if lab in labels:
-                    raise AsmError(f"line {st.line}: symbol '{lab}' already defined on line {label_line[lab]}")
+                    errors.append(f"line {st.line}: symbol '{lab}' already defined on line {label_line[lab]}")
+                    continue
                 if lab in self.externs:
-                    raise AsmError(f"line {st.line}: '{lab}' is provided by the harness; do not define it")
+                    errors.append(f"line {st.line}: '{lab}' is provided by the harness; do not define it")
+                    continue
                 labels[lab] = (sec, offs[sec])
                 label_line[lab] = st.line
             if st.op is None:
@@ -726,18 +731,26 @@ class _Assembler:
                 self.unknown = False
                 data, words = self._stmt(st, sec, offs[sec])
             except _E as e:
-                raise AsmError(f"line {st.line}: {e}  [{st.text}]") from None
+                errors.append(f"line {st.line}: {e}  [{st.text}]")
+                if op.startswith(".") or sec not in ("text", "rodata", "data"):
+                    continue
+                data, words = b"\0\0\0\0", True   # placeholder so later addresses stay plausible
             if data is None:
                 continue
             if sec == "bss" and any(data):
-                raise AsmError(f"line {st.line}: only zero-filled data may go in .bss  [{st.text}]")
+                errors.append(f"line {st.line}: only zero-filled data may go in .bss  [{st.text}]")
+                continue
             if words and sec == "bss":
-                raise AsmError(f"line {st.line}: instruction placed in .bss  [{st.text}]")
+                errors.append(f"line {st.line}: instruction placed in .bss  [{st.text}]")
+                continue
             if final and words and sec == "text":
                 for k in range(len(data) // 4):
                     self.line_map[self.dot + 4 * k] = (st.line, st.text)
             out[sec] += data
             offs[sec] += len(data)
+        if final and errors:
+            more = f"\n... and {len(errors) - 15} more" if len(errors) > 15 else ""
+            raise AsmError(errors[0] if len(errors) == 1 else f"{len(errors)} errors\n" + "\n".join(errors[:15]) + more)
         # section bases for the next pass
         base = {"text": TEXT_BASE}
         base["rodata"] = _align(TEXT_BASE + offs["text"], 16)
@@ -848,6 +861,9 @@ class _Assembler:
             return [self.enc_r(f7, self.reg(a[2]), self.reg(a[1]), f3, self.reg(a[0]))]
         if m in I_ALU:
             need(3, "rd, rs1, imm")
+            if self.is_reg(a[2]):
+                reg_form = next(k for k, v in R_IMM_ALIAS.items() if v == m)
+                raise _E(f"'{m}' takes an immediate as its last operand; use '{reg_form}' for a register")
             return [self.enc_i(self.value(a[2]), self.reg(a[1]), I_ALU[m], self.reg(a[0]), 0x13, m)]
         if m in SHIFT_I:
             need(3, "rd, rs1, shamt")
